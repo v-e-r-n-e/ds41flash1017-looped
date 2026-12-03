@@ -2,4 +2,4 @@
 
 from __future__ import annotations
 
-__all__ = ["livecodebench", "speed", "regression"]
+__all__ = ["livecodebench", "speed", "regression", "inspect_suite"]

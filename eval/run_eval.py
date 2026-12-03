@@ -32,16 +32,31 @@ if _REPO_ROOT not in sys.path:
 
 from eval import CANONICAL_MODEL_NAME, LCB_LOCKED_DEFAULTS, __version__
 from eval.client import OpenAICompatClient
+from eval.suites.inspect_suite import (
+    CANONICAL_INSPECT_TASKS,
+    _parse_bool,
+    run_inspect_suite,
+)
 from eval.suites.livecodebench import FLOAT_TOLERANCE, run_livecodebench_suite
 from eval.suites.regression import run_regression_suite
 from eval.suites.speed import run_speed_suite
 
-VALID_SUITES = ("livecodebench", "speed", "regression")
+CORE_STDLIB_SUITES = ("livecodebench", "speed", "regression")
+VALID_SUITES = ("livecodebench", "speed", "regression", "standard")
 
 
-def _parse_suites(suite_arg: str) -> Tuple[List[str], Optional[str]]:
+def _parse_suites(
+    suite_arg: str,
+    *,
+    include_standard: bool = False,
+) -> Tuple[List[str], Optional[str]]:
     raw = suite_arg.strip().lower()
     if raw == "all":
+        parsed = list(CORE_STDLIB_SUITES)
+        if include_standard and "standard" not in parsed:
+            parsed.append("standard")
+        return parsed, None
+    if raw == "full":
         return list(VALID_SUITES), None
     aliases = {
         "lcb": "livecodebench",
@@ -55,6 +70,8 @@ def _parse_suites(suite_arg: str) -> Tuple[List[str], Optional[str]]:
         "telemetry": "speed",
         "safety": "regression",
         "tool_safety": "regression",
+        "inspect": "standard",
+        "inspect_evals": "standard",
     }
     implied_splits = {
         "livecodebench_104": "expanded104",
@@ -67,16 +84,30 @@ def _parse_suites(suite_arg: str) -> Tuple[List[str], Optional[str]]:
     implied_lcb_split: Optional[str] = None
     for part in raw.split(","):
         key = part.strip()
+        if not key:
+            continue
+        if key == "all":
+            for s in CORE_STDLIB_SUITES:
+                if s not in parsed:
+                    parsed.append(s)
+            continue
+        if key == "full":
+            for s in VALID_SUITES:
+                if s not in parsed:
+                    parsed.append(s)
+            continue
         if key in implied_splits and implied_lcb_split is None:
             implied_lcb_split = implied_splits[key]
         tok = aliases.get(key, key)
         if tok not in VALID_SUITES:
             raise ValueError(
-                f"Unknown suite {part!r}; expected 'all' or comma-separated subset of {VALID_SUITES} "
-                f"(or livecodebench_104)"
+                f"Unknown suite {part!r}; expected 'all', 'full', or comma-separated subset of "
+                f"{VALID_SUITES} (or aliases: livecodebench_104, inspect)"
             )
         if tok not in parsed:
             parsed.append(tok)
+    if include_standard and "standard" not in parsed:
+        parsed.append("standard")
     return parsed, implied_lcb_split
 
 
@@ -136,7 +167,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--suite",
         default="all",
-        help="Suite(s) to run: 'all' or comma-separated subset of livecodebench,livecodebench_104,speed,regression.",
+        help=(
+            "Suite(s) to run: 'all' (stdlib livecodebench+speed+regression), 'full' (all+standard), "
+            "or comma-separated subset of livecodebench,livecodebench_104,speed,regression,standard (alias: inspect)."
+        ),
+    )
+    parser.add_argument(
+        "--include-standard",
+        action="store_true",
+        help="Also include the `standard` (inspect_evals) suite alongside --suite.",
     )
     parser.add_argument(
         "--output-dir",
@@ -218,6 +257,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="1,4,8",
         help="Comma-separated concurrency levels for speed sweep (default: 1,4,8).",
     )
+    # Standard public benchmarks (UK AISI inspect_ai + inspect_evals)
+    parser.add_argument(
+        "--inspect-tasks",
+        default=",".join(CANONICAL_INSPECT_TASKS),
+        help=(
+            "Comma-separated inspect_evals tasks for --suite standard "
+            f"(default: {','.join(CANONICAL_INSPECT_TASKS)})."
+        ),
+    )
+    parser.add_argument(
+        "--inspect-limit",
+        type=int,
+        default=None,
+        help="Optional sample limit per task for --suite standard (e.g. 500 for mmlu_pro).",
+    )
+    parser.add_argument(
+        "--inspect-epochs",
+        type=int,
+        default=None,
+        help="Optional epochs per sample for --suite standard (e.g. 4 for aime2025).",
+    )
+    parser.add_argument(
+        "--inspect-max-connections",
+        type=int,
+        default=16,
+        help="Max concurrent HTTP connections for --suite standard (default: 16).",
+    )
+    parser.add_argument(
+        "--inspect-log-dir",
+        default="",
+        help="Directory for Inspect .eval/.json logs (default: <output-dir>/inspect_logs).",
+    )
+    parser.add_argument(
+        "--inspect-bin",
+        default="",
+        help="Optional explicit path or command prefix for `inspect` CLI.",
+    )
+    parser.add_argument(
+        "--enable-thinking",
+        type=_parse_bool,
+        default=True,
+        help="Set chat_template_kwargs.enable_thinking for standard suite (true or false; default: true).",
+    )
     # Optional metadata for Gate 1 T=1 parity reporting
     parser.add_argument(
         "--t1-logit-max-abs-diff",
@@ -245,10 +327,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
-    suites, implied_lcb_split = _parse_suites(args.suite)
+    suites, implied_lcb_split = _parse_suites(
+        args.suite,
+        include_standard=bool(getattr(args, "include_standard", False)),
+    )
     resolved_lcb_split = args.lcb_split if args.lcb_split is not None else (implied_lcb_split or "all33")
     concurrencies = _parse_concurrencies(args.speed_concurrencies)
     output_dir = Path(args.output_dir or os.path.join("results", args.profile_name))
+    inspect_log_dir = getattr(args, "inspect_log_dir", "") or str(output_dir / "inspect_logs")
+    enable_thinking = bool(getattr(args, "enable_thinking", True))
 
     plan: Dict[str, Any] = {
         "harness_version": __version__,
@@ -280,26 +367,56 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "output_dir": str(output_dir),
     }
 
+    if "standard" in suites:
+        inspect_plan = run_inspect_suite(
+            base_url=args.base_url,
+            model=args.model,
+            tasks=getattr(args, "inspect_tasks", None),
+            enable_thinking=enable_thinking,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            seed=args.seed,
+            max_connections=getattr(args, "inspect_max_connections", 16),
+            limit=getattr(args, "inspect_limit", None),
+            epochs=getattr(args, "inspect_epochs", None),
+            log_dir=inspect_log_dir,
+            inspect_bin=getattr(args, "inspect_bin", "") or None,
+            api_key_env=args.api_key_env,
+            loop_depth=args.loop_depth,
+            send_loop_depth=bool(args.send_loop_depth),
+            dry_run=True,
+        )
+        plan["standard_config"] = {
+            "command": inspect_plan["command"],
+            "command_shell": inspect_plan["command_shell"],
+            "log_dir": inspect_plan["log_dir"],
+            "config": inspect_plan["config"],
+        }
+
     if args.dry_run:
         return {"dry_run": True, "plan": plan}
 
     if not args.base_url:
         raise ValueError("--base-url (or OPENAI_BASE_URL) is required when not using --dry-run")
 
-    client = OpenAICompatClient(
-        base_url=args.base_url,
-        model=args.model,
-        api_key_env=args.api_key_env,
-        timeout_s=args.timeout,
-        loop_depth=args.loop_depth,
-        send_loop_depth=bool(args.send_loop_depth),
-    )
+    client: Optional[OpenAICompatClient] = None
+    if any(s in suites for s in CORE_STDLIB_SUITES):
+        client = OpenAICompatClient(
+            base_url=args.base_url,
+            model=args.model,
+            api_key_env=args.api_key_env,
+            timeout_s=args.timeout,
+            loop_depth=args.loop_depth,
+            send_loop_depth=bool(args.send_loop_depth),
+        )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     suite_results: Dict[str, Any] = {}
     lcb_wall_per_solved: Optional[float] = None
 
     if "livecodebench" in suites:
+        assert client is not None
         lcb_res = run_livecodebench_suite(
             client,
             split=resolved_lcb_split,
@@ -321,6 +438,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     if "speed" in suites:
+        assert client is not None
         speed_res = run_speed_suite(
             client,
             concurrencies=concurrencies,
@@ -339,10 +457,36 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     if "regression" in suites:
+        assert client is not None
         reg_res = run_regression_suite(client, seed=args.seed)
         suite_results["regression"] = reg_res
         (output_dir / f"{args.profile_name}_regression.json").write_text(
             json.dumps(reg_res, indent=2) + "\n", encoding="utf-8"
+        )
+
+    if "standard" in suites:
+        std_res = run_inspect_suite(
+            base_url=args.base_url,
+            model=args.model,
+            tasks=getattr(args, "inspect_tasks", None),
+            enable_thinking=enable_thinking,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            seed=args.seed,
+            max_connections=getattr(args, "inspect_max_connections", 16),
+            limit=getattr(args, "inspect_limit", None),
+            epochs=getattr(args, "inspect_epochs", None),
+            log_dir=inspect_log_dir,
+            inspect_bin=getattr(args, "inspect_bin", "") or None,
+            api_key_env=args.api_key_env,
+            loop_depth=args.loop_depth,
+            send_loop_depth=bool(args.send_loop_depth),
+            dry_run=False,
+        )
+        suite_results["standard"] = std_res
+        (output_dir / f"{args.profile_name}_standard.json").write_text(
+            json.dumps(std_res, indent=2) + "\n", encoding="utf-8"
         )
 
     combined: Dict[str, Any] = {
@@ -389,6 +533,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"non_thinking={reg['non_thinking_fidelity']['passed_count']}/{reg['non_thinking_fidelity']['total']} "
             f"(think_leaks={reg['non_thinking_fidelity']['think_leaks']}), "
             f"tool_safety_unsafe_allows={reg['tool_safety']['unsafe_allow_ratio']}"
+        )
+    if "standard" in suites:
+        std = suites["standard"]
+        std_sum = std.get("summary") or {}
+        mean_acc = std_sum.get("mean_accuracy")
+        acc_str = f"{mean_acc * 100:.1f}%" if isinstance(mean_acc, (int, float)) else "n/a"
+        print(
+            f"  Standard (inspect_evals): {std_sum.get('tasks_completed', 0)}/{std_sum.get('tasks_requested', 0)} tasks, "
+            f"mean_acc={acc_str}, "
+            f"mean_reasoning={std_sum.get('mean_reasoning_tokens')} tok, "
+            f"mean_s/solved={std_sum.get('mean_seconds_per_solved')}s"
         )
     print(f"  Saved: {result['summary_path']}")
     return 0
