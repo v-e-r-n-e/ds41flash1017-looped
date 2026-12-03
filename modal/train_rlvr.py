@@ -36,6 +36,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import types
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -787,6 +788,12 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint as grad_ckpt
 
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+
     run_name = str(config_dict.get("run_name") or "rlvr_tier2")
     max_steps = int(config_dict.get("max_steps", 1200))
     checkpoint_every = int(config_dict.get("checkpoint_every", 100))
@@ -1081,6 +1088,7 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
 
     try:
         for step in range(start_step, max_steps):
+            step_t0 = time.perf_counter()
             task = tasks[(step + py_rng.randint(0, len(tasks) - 1)) % len(tasks)]
             prompt_ids = tokenizer(task["prompt"], return_tensors="pt", truncation=True, max_length=2048)["input_ids"]
             prompt_len = int(prompt_ids.shape[1])
@@ -1108,6 +1116,12 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
             advs, skipped = compute_grpo_dapo_advantages(rewards_list, dynamic_sampling=dynamic_sampling)
             if skipped:
                 skipped_groups += 1
+                step_s = max(1e-6, time.perf_counter() - step_t0)
+                print(
+                    f"[rlvr] step={step + 1}/{max_steps} reward={reward_history[-1]:.4f} "
+                    f"pass_rate={pass_rate_history[-1]:.2%} step_s={step_s:.2f}s status=skipped_zero_var",
+                    flush=True,
+                )
                 continue
 
             # Compute frozen SFT reference logprobs by temporarily swapping ref weights
@@ -1145,6 +1159,14 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
 
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             optimizer.step()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            step_s = max(1e-6, time.perf_counter() - step_t0)
+            print(
+                f"[rlvr] step={step + 1}/{max_steps} reward={reward_history[-1]:.4f} "
+                f"pass_rate={pass_rate_history[-1]:.2%} step_s={step_s:.2f}s skipped={skipped_groups}",
+                flush=True,
+            )
 
             if checkpoint_every > 0 and ((step + 1) % checkpoint_every == 0):
                 step_dir = run_dir / f"step_{step + 1:06d}"

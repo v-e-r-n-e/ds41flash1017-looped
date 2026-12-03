@@ -876,6 +876,12 @@ def precompute_l20_remote(
     import torch.nn.functional as F
     from safetensors.torch import save_file as save_safetensors
 
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_dtype = torch.bfloat16
 
@@ -956,10 +962,12 @@ def precompute_l20_remote(
 
             if is_shard_verified(cache_dir, shard_name, meta_name, existing_shards):
                 skipped_verified += 1
+                print(f"[precompute] shard={shard_idx + 1}/{total_shards} status=skipped_verified", flush=True)
                 continue
             if completed_this_run >= max_steps:
                 break
 
+            shard_t0 = time.perf_counter()
             start = shard_idx * shard_size_samples
             batch_records = prompt_records[start : start + shard_size_samples]
             if not batch_records:
@@ -1017,6 +1025,7 @@ def precompute_l20_remote(
 
             # Step 2: Stream official DeepSeek-V4.1 encoder chunks L0..L20 (FP8 trunks + MXFP4 experts + os.pread Engram)
             for chunk_start, chunk_end in layer_chunks:
+                chunk_t0 = time.perf_counter()
                 chunk_layers: Dict[int, Any] = {}
                 for layer_idx in range(chunk_start, chunk_end + 1):
                     layer_mod, st = load_dsv41_layer_torch(
@@ -1074,7 +1083,14 @@ def precompute_l20_remote(
                 del chunk_layers
                 gc.collect()
                 if torch.cuda.is_available():
+                    torch.cuda.synchronize()
                     torch.cuda.empty_cache()
+                chunk_s = max(1e-6, time.perf_counter() - chunk_t0)
+                print(
+                    f"[precompute] shard={shard_idx + 1}/{total_shards} layers=L{chunk_start}-L{chunk_end} "
+                    f"seqs={len(seq_items)} chunk_s={chunk_s:.1f}s",
+                    flush=True,
+                )
 
             # Step 3: Pack unpadded L20 4-stream states + pre_lag + L20 shared_kv/indexer state atomically
             token_states_list: List[torch.Tensor] = []
@@ -1187,6 +1203,14 @@ def precompute_l20_remote(
 
             completed_this_run += 1
             total_tokens_written += int(n_tokens)
+            shard_s = max(1e-6, time.perf_counter() - shard_t0)
+            tok_s = float(n_tokens) / shard_s
+            print(
+                f"[precompute] shard={shard_idx + 1}/{total_shards} samples={len(sample_offsets) - 1} "
+                f"tokens={int(n_tokens)} shard_s={shard_s:.1f}s tok_s={tok_s:.1f} "
+                f"completed={len(existing_shards)}/{total_shards}",
+                flush=True,
+            )
     finally:
         raw_index.close()
 
