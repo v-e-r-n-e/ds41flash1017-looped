@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from modal.config import DS41_ARCH, ModelArchitecture
+from .config import DS41_ARCH, ModelArchitecture
 
 
 @dataclass(frozen=True)

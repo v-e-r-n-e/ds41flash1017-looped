@@ -15,8 +15,8 @@ Owned by `modal-trainer`. Implements Tiers 1–2 Modal pipelines for `deepseek-a
 | `models.py` | Tier 2 | Pass-conditioned Core/Coda LoRA (`r=64–128` → `307M–593M` params), pass-conditioned MoE router adaptation (`L24–L35`), per-pass workspace EntryGates, step embeddings, LoopCD-Hidden, bit-exact `T=1` stock parity. |
 | `train_sft.py` | Tier 2 | `4×–8× H200` FSDP SFT trainer gated behind `--tier2-approved` with randomized depth `T ∈ {1, 2, 3}` and `≥15%` mixed replay. |
 | `train_rlvr.py` | Tier 2 | `4×–8× H200` GRPO/DAPO RLVR trainer gated behind `--tier2-approved` with subprocess unit-test + JSON/tool-schema verifiers and `R = R_correctness - λ_len * max(0, tokens - target_budget) - λ_format * format_penalty`. |
-| `eval_runner.py` | Tier 1 | Isolated `4× H200`/`4× B200` Modal A/B runner for `stock`, `vllm_loop`, and `flare_loop`, aligned with `eval/run_eval.py` (`--base-url`, `--model DeepSeek-V4.1-Flash`, `--profile-name`, `--loop-depth`, `--suite`, `--output-dir`). |
-| `tests/` | All | Automated `unittest` suite covering dry-runs, budget caps, VRAM checks, secret hygiene, and synthetic forward/backward smoke tests. |
+| `eval_runner.py` | Tier 1 | Isolated `4× H200`/`4× B200` Modal A/B runner for `stock`, `vllm_loop`, and `flare_loop` with persistent `dsv41-eval-results` (`/vol/results`), `inspect-ai`/`inspect-evals` runtime, `--suite standard`/`full` forwarding (`--inspect-tasks`, `--inspect-limit`, `--inspect-epochs`), and guaranteed `SIGTERM` → `SIGKILL` teardown. |
+| `tests/` | All | Automated `unittest` suite covering dry-runs, budget caps, VRAM checks, secret hygiene, synthetic forward/backward smoke tests, zero-`NotImplementedError` Tier 1 checks, and end-to-end mocked server eval lifecycles. |
 
 ## Estimated Cost & VRAM Table
 

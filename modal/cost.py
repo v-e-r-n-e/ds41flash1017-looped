@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Dict, Optional
 
-from modal.config import (
+from .config import (
     DS41_ARCH,
     TIER1_MAX_USD,
     TIER2_MAX_USD,

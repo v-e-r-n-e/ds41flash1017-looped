@@ -59,6 +59,9 @@ L20_CACHE_MOUNT_PATH: str = "/vol/l20-cache"
 CHECKPOINTS_VOLUME_NAME: str = "dsv41-checkpoints"
 CHECKPOINTS_MOUNT_PATH: str = "/vol/checkpoints"
 
+RESULTS_VOLUME_NAME: str = "dsv41-eval-results"
+RESULTS_MOUNT_PATH: str = "/vol/results"
+
 HF_SECRET_NAME: str = "hf-token"
 HF_TOKEN_ENV_VAR: str = "HF_TOKEN"
 

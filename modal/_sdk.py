@@ -3,20 +3,30 @@
 Because this repository stores its Modal apps under ``modal/``, running
 ``python3 modal/<app>.py`` from the repository root places the repository root
 on ``sys.path``, which can shadow the third-party ``modal`` SDK package.
+Conversely, running ``modal run modal/<app>.py`` or executing inside a remote
+Modal container preloads the third-party ``modal`` SDK into ``sys.modules["modal"]``
+(including its own ``modal.config``), which shadows local ``modal.*`` imports.
 
-This module resolves the real Modal SDK when installed (including when launched
-via ``modal run modal/<app>.py``) and falls back to lightweight local stubs so
-that ``--dry-run``, cost estimation, and local unit tests work cleanly without
-requiring the Modal SDK or network access.
+This module:
+  1. Resolves the real Modal SDK cleanly using ``os.path.realpath`` filtering
+     and full ``modal.*`` ``sys.modules`` snapshotting so local ``modal.config``
+     is never clobbered during ``unittest`` runs.
+  2. Provides a collision-free ``ds41_modal`` package alias pointing to this
+     directory whenever third-party ``modal`` owns ``sys.modules["modal"]``.
+  3. Falls back to lightweight offline stubs (including ``app.run()`` context
+     manager and ``@app.local_entrypoint()``) when the Modal SDK is unavailable
+     or ``DS41_MODAL_FORCE_STUB=1`` is set.
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import os
 import sys
+import types
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 
 class ModalSDKUnavailableError(RuntimeError):
@@ -124,6 +134,13 @@ class _StubApp:
         self.name = name
         self.image = image
         self.registered_functions: Dict[str, Dict[str, Any]] = {}
+        self.local_entrypoints: Dict[str, Callable[..., Any]] = {}
+
+    @contextlib.contextmanager
+    def run(self, *args: Any, **kwargs: Any) -> Iterator["_StubApp"]:
+        """No-op hydration context manager matching ``modal.App.run()``."""
+        _ = (args, kwargs)
+        yield self
 
     def function(self, **kwargs: Any) -> Callable[[Callable[..., Any]], _StubFunctionWrapper]:
         def decorator(fn: Callable[..., Any]) -> _StubFunctionWrapper:
@@ -139,8 +156,11 @@ class _StubApp:
 
         return decorator
 
-    def local_entrypoint(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def local_entrypoint(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        _ = (args, kwargs)
+
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self.local_entrypoints[fn.__name__] = fn
             return fn
 
         return decorator
@@ -178,10 +198,36 @@ class _StubModalSDK:
         return decorator
 
 
+def _local_modal_dir_realpath() -> str:
+    return os.path.realpath(str(Path(__file__).resolve().parent))
+
+
+def _is_local_modal_module(mod: Any) -> bool:
+    if mod is None:
+        return False
+    mfile = getattr(mod, "__file__", None)
+    if mfile:
+        try:
+            if os.path.realpath(str(Path(mfile).resolve().parent)) == _local_modal_dir_realpath():
+                return True
+        except Exception:
+            pass
+    mpath = getattr(mod, "__path__", None)
+    if mpath:
+        for entry in mpath:
+            try:
+                if os.path.realpath(str(entry)) == _local_modal_dir_realpath():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def _is_real_modal_module(mod: Any) -> bool:
     return (
         mod is not None
         and not getattr(mod, "__is_stub__", False)
+        and not _is_local_modal_module(mod)
         and hasattr(mod, "App")
         and hasattr(mod, "Image")
         and hasattr(mod, "Volume")
@@ -189,12 +235,31 @@ def _is_real_modal_module(mod: Any) -> bool:
     )
 
 
+def ensure_ds41_modal_package(local_dir: Optional[Path] = None) -> str:
+    """Register collision-free ``ds41_modal`` package pointing to this directory.
+
+    Returns ``"ds41_modal"``. Safe to call whether or not third-party ``modal``
+    owns ``sys.modules["modal"]``.
+    """
+    target_dir = Path(local_dir).resolve() if local_dir is not None else Path(__file__).resolve().parent
+    if "ds41_modal" not in sys.modules:
+        pkg = types.ModuleType("ds41_modal")
+        pkg.__path__ = [str(target_dir)]
+        pkg.__file__ = str(target_dir / "__init__.py")
+        pkg.__package__ = "ds41_modal"
+        sys.modules["ds41_modal"] = pkg
+    return "ds41_modal"
+
+
 def load_modal_sdk() -> Tuple[Any, bool]:
     """Return ``(modal_sdk_or_stub, is_real_sdk)``.
 
     If ``DS41_MODAL_FORCE_STUB=1`` is set, always returns the offline stub.
     Otherwise checks whether the real third-party ``modal`` SDK is already
-    imported or importable from outside this repository root.
+    imported or importable from outside this repository root (using
+    ``os.path.realpath`` so symlinks such as ``/tmp`` -> ``/private/tmp`` do not
+    mismatch, and snapshotting all ``modal.*`` ``sys.modules`` entries when
+    local ``modal`` is already loaded so local ``modal.config`` is never clobbered).
     """
     if os.environ.get("DS41_MODAL_FORCE_STUB", "").strip() == "1":
         return _StubModalSDK, False
@@ -203,26 +268,40 @@ def load_modal_sdk() -> Tuple[Any, bool]:
     if _is_real_modal_module(existing):
         return existing, True
 
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    modal_dir = str(Path(__file__).resolve().parent)
+    local_modal_real = _local_modal_dir_realpath()
+    repo_root_real = os.path.realpath(str(Path(__file__).resolve().parent.parent))
     saved_path = list(sys.path)
-    saved_modal = sys.modules.pop("modal", None)
+    # Snapshot ALL modal and modal.* entries so probing never clobbers local modal.config
+    had_local_modal = _is_local_modal_module(existing)
+    saved_modal_modules: Dict[str, Any] = {
+        k: v for k, v in list(sys.modules.items()) if k == "modal" or k.startswith("modal.")
+    }
+    for k in saved_modal_modules:
+        sys.modules.pop(k, None)
+
+    loaded_real: Optional[Any] = None
     try:
         sys.path = [
             p
             for p in saved_path
-            if os.path.abspath(p or os.getcwd()) not in (repo_root, modal_dir)
+            if os.path.realpath(os.path.abspath(p or os.getcwd())) not in (repo_root_real, local_modal_real)
         ]
         candidate = importlib.import_module("modal")
         if _is_real_modal_module(candidate):
-            return candidate, True
+            loaded_real = candidate
     except Exception:
-        pass
+        loaded_real = None
     finally:
         sys.path = saved_path
-        if saved_modal is not None:
-            sys.modules["modal"] = saved_modal
+        if had_local_modal or loaded_real is None:
+            # Remove any third-party modal.* modules imported during the probe,
+            # then restore the exact pre-probe local modal.* snapshot.
+            for k in [k for k in list(sys.modules.keys()) if k == "modal" or k.startswith("modal.")]:
+                sys.modules.pop(k, None)
+            sys.modules.update(saved_modal_modules)
 
+    if loaded_real is not None:
+        return loaded_real, True
     return _StubModalSDK, False
 
 

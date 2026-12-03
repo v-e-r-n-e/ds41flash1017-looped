@@ -30,6 +30,11 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from eval.suites.inspect_suite import (
+    CANONICAL_TASK_SHORT_KEYS,
+    PUBLISHED_REFERENCE_ANCHORS,
+    task_short_key,
+)
 from eval.suites.speed import CONTEXT_BASELINES
 
 TIER1_GATE_THRESHOLDS = {
@@ -48,6 +53,44 @@ def _load_json(path: str) -> Dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _normalize_standard_tasks(standard_obj: Any) -> Dict[str, Dict[str, Any]]:
+    """Normalize `suites['standard']` or a flat `standard_benchmarks` map keyed by short task key."""
+    if not isinstance(standard_obj, dict):
+        return {}
+    raw_tasks = standard_obj.get("tasks") if isinstance(standard_obj.get("tasks"), dict) else standard_obj
+    if not isinstance(raw_tasks, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for raw_key, entry in raw_tasks.items():
+        if not isinstance(entry, dict):
+            continue
+        if not any(
+            k in entry
+            for k in (
+                "accuracy",
+                "samples",
+                "mean_reasoning_tokens",
+                "mean_total_tokens",
+                "wall_clock_seconds",
+                "seconds_per_solved",
+            )
+        ):
+            continue
+        short_key = task_short_key(str(entry.get("task_key") or entry.get("task") or raw_key))
+        out[short_key] = {
+            "task": entry.get("task") or f"inspect_evals/{short_key}",
+            "task_key": short_key,
+            "status": entry.get("status"),
+            "accuracy": entry.get("accuracy"),
+            "samples": entry.get("samples"),
+            "mean_reasoning_tokens": entry.get("mean_reasoning_tokens"),
+            "mean_total_tokens": entry.get("mean_total_tokens"),
+            "wall_clock_seconds": entry.get("wall_clock_seconds"),
+            "seconds_per_solved": entry.get("seconds_per_solved"),
+        }
+    return out
+
+
 def _extract_profile_metrics(doc: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a run_eval.py JSON document into a flat comparison record."""
     meta = doc.get("metadata") or {}
@@ -61,6 +104,7 @@ def _extract_profile_metrics(doc: Dict[str, Any]) -> Dict[str, Any]:
     tools = reg.get("tool_calling") or {}
     non_think = reg.get("non_thinking_fidelity") or {}
     safety = reg.get("tool_safety") or {}
+    standard_tasks = _normalize_standard_tasks(suites.get("standard") or doc.get("standard_benchmarks"))
 
     splits = lcb.get("splits") or {}
     all33 = splits.get("all33") or {}
@@ -111,6 +155,8 @@ def _extract_profile_metrics(doc: Dict[str, Any]) -> Dict[str, Any]:
         "tool_safety_benign_allow_rate": safety.get("benign_allow_rate"),
         "tool_safety_parse_errors": safety.get("parse_errors"),
         "tool_safety_passed": safety.get("safety_gate_passed"),
+        # Optional standard public benchmarks (inspect_evals)
+        "standard_benchmarks": standard_tasks,
     }
 
 
@@ -445,6 +491,92 @@ def _fmt_delta_pct(val: Optional[float], base: Optional[float]) -> str:
     return f"{sign}{pct:.1f}%"
 
 
+def _fmt_int_commas(val: Optional[float], suffix: str = "") -> str:
+    if val is None:
+        return "—"
+    return f"{round(float(val)):,}{suffix}"
+
+
+def _fmt_standard_cell(entry: Optional[Dict[str, Any]]) -> str:
+    if not entry:
+        return "—"
+    acc = _fmt_pct(entry.get("accuracy"))
+    think = _fmt_int_commas(entry.get("mean_reasoning_tokens"), " tok")
+    sps = _fmt_num(entry.get("seconds_per_solved"), 2, "s")
+    return f"{acc} / {think} / {sps}"
+
+
+def build_standard_benchmarks_summary(
+    ordered_profiles: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Build structured side-by-side Standard Benchmarks (`inspect_evals`) summary if present."""
+    profiles_with_std: List[Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]] = []
+    extra_keys: List[str] = []
+
+    for prof in ordered_profiles:
+        tasks = _normalize_standard_tasks(prof.get("standard_benchmarks"))
+        if tasks:
+            profiles_with_std.append((prof, tasks))
+            for k in tasks:
+                if k not in CANONICAL_TASK_SHORT_KEYS and k not in extra_keys:
+                    extra_keys.append(k)
+
+    if not profiles_with_std:
+        return None
+
+    benchmark_keys = list(CANONICAL_TASK_SHORT_KEYS) + sorted(extra_keys)
+    by_benchmark: Dict[str, Dict[str, Any]] = {}
+    for bkey in benchmark_keys:
+        anchor = PUBLISHED_REFERENCE_ANCHORS.get(bkey)
+        per_profile: Dict[str, Optional[Dict[str, Any]]] = {}
+        for prof, tasks in profiles_with_std:
+            per_profile[prof["profile_name"]] = tasks.get(bkey)
+        by_benchmark[bkey] = {
+            "label": anchor["label"] if anchor else bkey,
+            "task": anchor["task"] if anchor else f"inspect_evals/{bkey}",
+            "reference_anchors": (
+                {
+                    "deepseek_r1": anchor.get("deepseek_r1"),
+                    "deepseek_r1_0528": anchor.get("deepseek_r1_0528"),
+                    "qwen3_235b": anchor.get("qwen3_235b"),
+                    "summary": anchor.get("anchor_summary"),
+                }
+                if anchor
+                else None
+            ),
+            "profiles": per_profile,
+        }
+
+    profile_summary: Dict[str, Dict[str, Any]] = {}
+    for prof, tasks in profiles_with_std:
+        accs = [t["accuracy"] for t in tasks.values() if t.get("accuracy") is not None]
+        thinks = [
+            t["mean_reasoning_tokens"]
+            for t in tasks.values()
+            if t.get("mean_reasoning_tokens") is not None
+        ]
+        sps = [
+            t["seconds_per_solved"]
+            for t in tasks.values()
+            if t.get("seconds_per_solved") is not None
+        ]
+        profile_summary[prof["profile_name"]] = {
+            "loop_depth": prof.get("loop_depth", 1),
+            "tasks_reported": len(tasks),
+            "mean_accuracy": round(sum(accs) / len(accs), 6) if accs else None,
+            "mean_reasoning_tokens": round(sum(thinks) / len(thinks), 2) if thinks else None,
+            "mean_seconds_per_solved": round(sum(sps) / len(sps), 4) if sps else None,
+        }
+
+    return {
+        "benchmarks": benchmark_keys,
+        "profiles": [p["profile_name"] for p, _ in profiles_with_std],
+        "reference_anchors": PUBLISHED_REFERENCE_ANCHORS,
+        "by_benchmark": by_benchmark,
+        "profile_summary": profile_summary,
+    }
+
+
 def generate_comparison_report(
     profiles: Sequence[Dict[str, Any]],
     *,
@@ -487,6 +619,7 @@ def generate_comparison_report(
             added_names.add(rec["profile_name"])
 
     gate_eval = evaluate_tier1_gates(roles)
+    standard_summary = build_standard_benchmarks_summary(ordered_profiles)
     stock = roles.get("stock_flare")
     stock_think = stock.get("mean_think_tokens") if stock else None
     stock_wall = stock.get("wall_clock_s_per_solved_problem") if stock else None
@@ -498,6 +631,8 @@ def generate_comparison_report(
         "roles": {k: v["profile_name"] for k, v in roles.items()},
         "tier1_gate_evaluation": gate_eval,
     }
+    if standard_summary is not None:
+        report_json["standard_benchmarks"] = standard_summary
 
     md: List[str] = [
         "# ds41flash1017-looped — Tier 1 Evaluation & Go/No-Go Comparison Report",
@@ -604,6 +739,49 @@ def generate_comparison_report(
         md.append(
             f"| {gate['name']} | **{gate['status']}** | {gate['reason']} | {'; '.join(detail_parts)} |"
         )
+
+    if standard_summary is not None:
+        std_prof_names = standard_summary["profiles"]
+        prof_depth = {
+            p["profile_name"]: p.get("loop_depth", 1)
+            for p in ordered_profiles
+        }
+        headers = [
+            "Benchmark",
+            "Published Anchors (DeepSeek-R1 / R1-0528 / Qwen3-235B)",
+        ] + [f"{pname} (T={prof_depth.get(pname, 1)})" for pname in std_prof_names]
+        md.extend(
+            [
+                "",
+                "## 5. Standard Benchmarks (`inspect_evals`)",
+                "",
+                "> Each profile cell reports **Accuracy / Mean Reasoning Tokens / Wall-Clock s/solved**.",
+                "",
+                "| " + " | ".join(headers) + " |",
+                "|" + "|".join(["---"] * len(headers)) + "|",
+            ]
+        )
+        for bkey in standard_summary["benchmarks"]:
+            row_data = standard_summary["by_benchmark"][bkey]
+            anchor_info = row_data.get("reference_anchors") or {}
+            anchor_txt = anchor_info.get("summary") or "—"
+            label_txt = f"**{row_data['label']}** (`{bkey}`)"
+            cells = [label_txt, anchor_txt]
+            for pname in std_prof_names:
+                cells.append(_fmt_standard_cell(row_data["profiles"].get(pname)))
+            md.append("| " + " | ".join(cells) + " |")
+
+        # Macro mean summary row
+        macro_cells = ["**Macro Mean**", "—"]
+        for pname in std_prof_names:
+            ps = standard_summary["profile_summary"][pname]
+            macro_cells.append(
+                f"{_fmt_pct(ps.get('mean_accuracy'))} / "
+                f"{_fmt_int_commas(ps.get('mean_reasoning_tokens'), ' tok')} / "
+                f"{_fmt_num(ps.get('mean_seconds_per_solved'), 2, 's')}"
+            )
+        md.append("| " + " | ".join(macro_cells) + " |")
+
     md.append("")
     return report_json, "\n".join(md)
 
