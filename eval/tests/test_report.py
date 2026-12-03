@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import unittest
 
-from eval.report import evaluate_tier1_gates, generate_comparison_report
+from eval.report import _classify_profile_role, evaluate_tier1_gates, generate_comparison_report
 
 
 def _passing_profiles() -> dict:
@@ -182,6 +182,18 @@ class TestTier1ReportAndGates(unittest.TestCase):
         res2 = evaluate_tier1_gates(p2)
         self.assertEqual(res2["tier1_go_decision"], "NO-GO")
         self.assertEqual(res2["gates"][3]["status"], "FAIL")
+
+    def test_classify_profile_role_matches_modal_eval_runner_names(self) -> None:
+        self.assertEqual(_classify_profile_role("stock_t1", 1), "stock_flare")
+        self.assertEqual(_classify_profile_role("vllm_loop_t2", 2), "vllm_loop")
+        self.assertEqual(_classify_profile_role("flare_loop_t1_stockmtp", 1), "looped_flare_t1")
+        self.assertEqual(_classify_profile_role("flare_loop_t2_stockmtp", 2), "looped_flare_pre_mtp")
+        self.assertEqual(_classify_profile_role("flare_loop_t2_mtpdistill", 2), "looped_flare_post_mtp")
+        # Preserve hyphenated eval harness names as well
+        self.assertEqual(_classify_profile_role("stock-flare", 1), "stock_flare")
+        self.assertEqual(_classify_profile_role("looped-flare-t1", 1), "looped_flare_t1")
+        self.assertEqual(_classify_profile_role("looped-flare-pre-mtp", 2), "looped_flare_pre_mtp")
+        self.assertEqual(_classify_profile_role("looped-flare-post-mtp", 2), "looped_flare_post_mtp")
 
     def test_incomplete_when_profiles_missing(self) -> None:
         p = copy.deepcopy(_passing_profiles())

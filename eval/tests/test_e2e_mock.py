@@ -9,7 +9,7 @@ import unittest
 
 from eval.mock_server import MockOpenAIServer
 from eval.report import main as report_main
-from eval.run_eval import main as run_eval_main
+from eval.run_eval import build_arg_parser, main as run_eval_main, run_evaluation
 
 
 class TestEndToEndMockPipeline(unittest.TestCase):
@@ -28,6 +28,39 @@ class TestEndToEndMockPipeline(unittest.TestCase):
             ]
         )
         self.assertEqual(rc, 0)
+
+    def test_suite_livecodebench_104_alias_auto_selects_expanded104(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--profile-name",
+                "flare_loop_t2_stockmtp",
+                "--loop-depth",
+                "2",
+                "--suite",
+                "livecodebench_104",
+                "--dry-run",
+            ]
+        )
+        res = run_evaluation(args)
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["plan"]["suites"], ["livecodebench"])
+        self.assertEqual(res["plan"]["lcb_contract"]["split"], "expanded104")
+
+        # Explicit --lcb-split overrides implied split
+        args_override = parser.parse_args(
+            [
+                "--profile-name",
+                "flare_loop_t2_stockmtp",
+                "--suite",
+                "livecodebench_104",
+                "--lcb-split",
+                "fixture",
+                "--dry-run",
+            ]
+        )
+        res_override = run_evaluation(args_override)
+        self.assertEqual(res_override["plan"]["lcb_contract"]["split"], "fixture")
 
     def test_full_ab_pipeline_and_go_decision(self) -> None:
         """Run Stock Flare, vllm_loop, Looped Flare T=1, Pre-MTP, Post-MTP -> Report GO."""

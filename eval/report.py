@@ -116,16 +116,16 @@ def _extract_profile_metrics(doc: Dict[str, Any]) -> Dict[str, Any]:
 
 def _classify_profile_role(profile_name: str, loop_depth: int) -> Optional[str]:
     low = profile_name.lower()
-    if "stock" in low or "baseline" in low:
-        return "stock_flare"
     if "vllm" in low:
         return "vllm_loop"
-    if "post" in low and ("mtp" in low or "distill" in low):
-        return "looped_flare_post_mtp"
-    if "pre" in low and ("mtp" in low or "distill" in low):
-        return "looped_flare_pre_mtp"
+    if ("stock" in low or "baseline" in low) and "loop" not in low:
+        return "stock_flare"
     if "loop" in low and ("t1" in low or loop_depth == 1):
         return "looped_flare_t1"
+    if ("post" in low and ("mtp" in low or "distill" in low)) or "mtpdistill" in low:
+        return "looped_flare_post_mtp"
+    if ("pre" in low and ("mtp" in low or "distill" in low)) or "stockmtp" in low:
+        return "looped_flare_pre_mtp"
     if "loop" in low and "flare" in low and loop_depth >= 2:
         return "looped_flare_post_mtp"
     return None

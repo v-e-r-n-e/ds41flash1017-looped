@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
@@ -39,28 +39,45 @@ from eval.suites.speed import run_speed_suite
 VALID_SUITES = ("livecodebench", "speed", "regression")
 
 
-def _parse_suites(suite_arg: str) -> List[str]:
+def _parse_suites(suite_arg: str) -> Tuple[List[str], Optional[str]]:
     raw = suite_arg.strip().lower()
     if raw == "all":
-        return list(VALID_SUITES)
+        return list(VALID_SUITES), None
     aliases = {
         "lcb": "livecodebench",
+        "lcb33": "livecodebench",
+        "lcb104": "livecodebench",
+        "livecodebench_33": "livecodebench",
+        "livecodebench_104": "livecodebench",
+        "livecodebench_r13": "livecodebench",
         "coding": "livecodebench",
         "bench": "speed",
         "telemetry": "speed",
         "safety": "regression",
         "tool_safety": "regression",
     }
+    implied_splits = {
+        "livecodebench_104": "expanded104",
+        "lcb104": "expanded104",
+        "livecodebench_33": "all33",
+        "lcb33": "all33",
+        "livecodebench_r13": "hardest13",
+    }
     parsed: List[str] = []
+    implied_lcb_split: Optional[str] = None
     for part in raw.split(","):
-        tok = aliases.get(part.strip(), part.strip())
+        key = part.strip()
+        if key in implied_splits and implied_lcb_split is None:
+            implied_lcb_split = implied_splits[key]
+        tok = aliases.get(key, key)
         if tok not in VALID_SUITES:
             raise ValueError(
-                f"Unknown suite {part!r}; expected 'all' or comma-separated subset of {VALID_SUITES}"
+                f"Unknown suite {part!r}; expected 'all' or comma-separated subset of {VALID_SUITES} "
+                f"(or livecodebench_104)"
             )
         if tok not in parsed:
             parsed.append(tok)
-    return parsed
+    return parsed, implied_lcb_split
 
 
 def _parse_concurrencies(raw: str) -> List[int]:
@@ -119,7 +136,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--suite",
         default="all",
-        help="Suite(s) to run: 'all' or comma-separated subset of livecodebench,speed,regression.",
+        help="Suite(s) to run: 'all' or comma-separated subset of livecodebench,livecodebench_104,speed,regression.",
     )
     parser.add_argument(
         "--output-dir",
@@ -129,8 +146,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Apples-to-apples LiveCodeBench locked parameters
     parser.add_argument(
         "--lcb-split",
-        default="all33",
-        help="LiveCodeBench split: all33, hardest13 (r13), expanded104, or fixture.",
+        default=None,
+        help="LiveCodeBench split: all33, hardest13 (r13), expanded104, or fixture (defaults to expanded104 for --suite livecodebench_104, else all33).",
     )
     parser.add_argument(
         "--lcb-data-dir",
@@ -228,7 +245,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
-    suites = _parse_suites(args.suite)
+    suites, implied_lcb_split = _parse_suites(args.suite)
+    resolved_lcb_split = args.lcb_split if args.lcb_split is not None else (implied_lcb_split or "all33")
     concurrencies = _parse_concurrencies(args.speed_concurrencies)
     output_dir = Path(args.output_dir or os.path.join("results", args.profile_name))
 
@@ -242,7 +260,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "base_url": args.base_url,
         "suites": suites,
         "lcb_contract": {
-            "split": args.lcb_split,
+            "split": resolved_lcb_split,
             "data_dir": args.lcb_data_dir or None,
             "use_fixture": bool(args.use_fixture),
             "seed": args.seed,
@@ -284,7 +302,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     if "livecodebench" in suites:
         lcb_res = run_livecodebench_suite(
             client,
-            split=args.lcb_split,
+            split=resolved_lcb_split,
             data_dir=args.lcb_data_dir or None,
             use_fixture=bool(args.use_fixture),
             seed=args.seed,
