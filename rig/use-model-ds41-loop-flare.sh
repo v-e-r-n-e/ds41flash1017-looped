@@ -21,7 +21,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_FILE="${FLARE_LOOP_ENV_FILE:-${SCRIPT_DIR}/flare-loop.env}"
+ENV_FILE="${FLARE_LOOP_ENV_FILE:-}"
 DRY_RUN=0
 CHECK_ONLY=0
 ALLOW_LOSSLESS_KV=0
@@ -74,7 +74,8 @@ Options:
   --dry-run             Run preflight checks, simulate container stop, check RAM,
                         and print the exact docker run command without mutating Docker.
   --check-only          Run preflight checks only and exit without stopping or starting containers.
-  --env-file PATH       Path to flare-loop.env (default: <script_dir>/flare-loop.env).
+  --env-file PATH       Path to flare-loop.env (default: <script_dir>/flare-loop.env
+                        or <script_dir>/ds41/flare-loop.env).
   --allow-lossless-kv   Explicitly allow --lossless-kv-compression when FLARE_LOSSLESS_KV_COMPRESSION=1.
   -h, --help            Show this help message.
 EOF
@@ -108,6 +109,16 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -z "${ENV_FILE}" ]; then
+  if [ -f "${SCRIPT_DIR}/flare-loop.env" ]; then
+    ENV_FILE="${SCRIPT_DIR}/flare-loop.env"
+  elif [ -f "${SCRIPT_DIR}/ds41/flare-loop.env" ]; then
+    ENV_FILE="${SCRIPT_DIR}/ds41/flare-loop.env"
+  else
+    die "Env file not found at ${SCRIPT_DIR}/flare-loop.env or ${SCRIPT_DIR}/ds41/flare-loop.env (pass --env-file PATH)"
+  fi
+fi
 
 [ -f "${ENV_FILE}" ] || die "Env file not found: ${ENV_FILE}"
 

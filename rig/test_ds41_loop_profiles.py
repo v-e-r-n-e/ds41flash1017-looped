@@ -307,6 +307,37 @@ class TestFlareLoopSwitcher(unittest.TestCase):
             # Dry-run must NOT actually invoke docker
             self.assertFalse(docker_log.exists(), "docker binary was invoked during --dry-run")
 
+    def test_staged_life_os_ds41_env_fallback_without_env_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, docker_log = create_mock_probe_env(tmp)
+            env.pop("FLARE_LOOP_ENV_FILE", None)
+
+            # Mirror life-os staged layout: ops/rig/use-model-ds41-loop-flare.sh + ops/rig/ds41/flare-loop.env
+            staged_rig = tmp / "ops" / "rig"
+            staged_ds41 = staged_rig / "ds41"
+            staged_ds41.mkdir(parents=True, exist_ok=True)
+
+            staged_script = staged_rig / "use-model-ds41-loop-flare.sh"
+            staged_script.write_text(FLARE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+            staged_script.chmod(0o755)
+
+            generated_env = write_test_flare_env(tmp)
+            (staged_ds41 / "flare-loop.env").write_text(
+                generated_env.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+
+            res = subprocess.run(
+                [str(staged_script), "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn(str(staged_ds41 / "flare-loop.env"), res.stdout)
+            self.assertIn("--served-model-name DeepSeek-V4.1-Flash", res.stdout)
+            self.assertFalse(docker_log.exists())
+
     def test_check_only_happy_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -692,6 +723,7 @@ class TestRunbookAndSecurity(unittest.TestCase):
             "chat_template_kwargs.enable_thinking",
             "ds41-flare",
             "ds41-flash",
+            "docker rm -f ds41-flare-loop ds41-loop-vllm",
             "350 GiB",
         )
         for phrase in required_phrases:

@@ -28,6 +28,8 @@ cp rig/flare-publisher-local.json.tmpl ~/dev/tools/life-os/ops/rig/ds41/flare-pu
 cp rig/use-model-ds41-loop-flare.sh ~/dev/tools/life-os/ops/rig/use-model-ds41-loop-flare.sh
 cp rig/use-model-ds41-loop-vllm.sh ~/dev/tools/life-os/ops/rig/use-model-ds41-loop-vllm.sh
 cp rig/test_ds41_loop_profiles.py ~/dev/tools/life-os/ops/rig/tests/test_ds41_loop_profiles.py
+# NOTE: During life-os PR integration, also register `ds41-flare-loop` and `ds41-loop-vllm`
+# in `ops/rig/use-model.sh`'s Engram container stop list so stock profile switches stop them automatically.
 
 # 2. Verify locally inside life-os before committing
 bash -n ~/dev/tools/life-os/ops/rig/use-model-ds41-loop-flare.sh
@@ -154,18 +156,20 @@ Stock `/mnt/models/flare` (`rev 1a828e726b79adef9a686afd66a588567e20d96c`) and s
 
 ### Primary Rollback (1 command — Stock NVIDIA Flare `ds41-flare`)
 
+Because stock `use-model.sh` may not yet list candidate containers (`ds41-flare-loop` / `ds41-loop-vllm`) until registered in `life-os`, always stop/remove them first so `:8000` and `≥291 GiB` host RAM are released before `use-model.sh ds41-flare` runs:
+
 ```bash
 # Ensure watchdog stays paused during rollback
 sudo systemctl stop llm-hub-watchdog.timer llm-hub-watchdog.service 2>/dev/null || true
 
-# 1-command rollback to stock ds41-flare
-~/ops/rig/use-model.sh ds41-flare
+# 1-command rollback: release candidate Engram container & immediately launch stock ds41-flare
+docker rm -f ds41-flare-loop ds41-loop-vllm 2>/dev/null || true && sleep 2 && ~/ops/rig/use-model.sh ds41-flare
 ```
 
 ### Secondary Fallback (Stock vLLM `ds41-flash`)
 
 ```bash
-~/ops/rig/use-model.sh ds41-flash
+docker rm -f ds41-flare-loop ds41-loop-vllm 2>/dev/null || true && sleep 2 && ~/ops/rig/use-model.sh ds41-flash
 ```
 
 ### Post-Rollback Verification (Mandatory)
