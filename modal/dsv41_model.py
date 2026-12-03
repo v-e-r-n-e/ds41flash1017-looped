@@ -1361,7 +1361,7 @@ def _get_triton_ops() -> Optional[Dict[str, Any]]:
             if n_items == 0:
                 return x_flat.reshape(orig_shape)
             out = torch.empty_like(x_flat)
-            need_bwd = bool(torch.is_grad_enabled() and logits.requires_grad)
+            need_bwd = bool(ctx.needs_input_grad[0])
             if need_bwd:
                 b_all = torch.empty((iters, n_items, 4, 4), device=x_flat.device, dtype=torch.float32)
                 c_all = torch.empty((iters, n_items, 4, 4), device=x_flat.device, dtype=torch.float32)
@@ -1649,7 +1649,7 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
                 ctx.use_triton = True
                 ctx.block_m = block_m
                 ctx.max_tiles = max_tiles
-                need_grad = bool(torch.is_grad_enabled() and (x.requires_grad or weights.requires_grad))
+                need_grad = bool(any(ctx.needs_input_grad))
                 save_gu = need_grad and (m_total * inter_dim <= _MXFP4MoEFn._SAVE_GU_MAX_ELEMS)
                 ctx.has_saved_gu = save_gu
                 if save_gu:
