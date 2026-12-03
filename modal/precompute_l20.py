@@ -18,48 +18,90 @@ Usage (local dry-run & synthetic smoke):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
+import importlib
 import json
 import math
+import os
+import random
 import sys
 import time
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # optional at parse time for standalone `modal run`
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = str(_THIS_DIR.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from modal._sdk import HAS_REAL_MODAL_SDK, is_remote_launch_allowed, modal_sdk
-from modal.config import (
-    BASE_MODEL_REPO,
-    BASE_MODEL_REVISION,
-    DEFAULT_L20_DOMAIN_MIX,
-    DS41_ARCH,
-    HF_SECRET_NAME,
-    HF_TOKEN_ENV_VAR,
-    L20_CACHE_MOUNT_PATH,
-    L20_CACHE_VOLUME_NAME,
-    MIN_MIXED_REPLAY_RATIO,
-    WEIGHTS_MOUNT_PATH,
-    WEIGHTS_VOLUME_NAME,
-    assert_no_secrets,
-)
-from modal.cost import (
-    CostEstimate,
-    VRAMBudget,
-    enforce_budget_guardrails,
-    enforce_vram_budget,
-    estimate_job_cost,
-    estimate_vram_budget,
-    format_preflight_banner,
-)
+
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, and ``cost`` without colliding with third-party ``modal``."""
+    if __package__ in ("modal", "ds41_modal"):
+        pkg = __package__
+    else:
+        existing = sys.modules.get("modal")
+        mfile = getattr(existing, "__file__", None) if existing is not None else None
+        is_local = (
+            existing is not None
+            and mfile is not None
+            and os.path.realpath(str(Path(mfile).resolve().parent)) == os.path.realpath(str(_THIS_DIR))
+        )
+        if is_local:
+            pkg = "modal"
+        else:
+            if "ds41_modal" not in sys.modules:
+                mod = types.ModuleType("ds41_modal")
+                mod.__path__ = [str(_THIS_DIR)]
+                mod.__file__ = str(_THIS_DIR / "__init__.py")
+                mod.__package__ = "ds41_modal"
+                sys.modules["ds41_modal"] = mod
+            pkg = "ds41_modal"
+    return (
+        importlib.import_module(f"{pkg}._sdk"),
+        importlib.import_module(f"{pkg}.config"),
+        importlib.import_module(f"{pkg}.cost"),
+    )
+
+
+_sdk_mod, _cfg_mod, _cost_mod = _import_local_modal_submodules()
+HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
+is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
+modal_sdk = _sdk_mod.modal_sdk
+
+BASE_MODEL_REPO = _cfg_mod.BASE_MODEL_REPO
+BASE_MODEL_REVISION = _cfg_mod.BASE_MODEL_REVISION
+DEFAULT_L20_DOMAIN_MIX = _cfg_mod.DEFAULT_L20_DOMAIN_MIX
+DS41_ARCH = _cfg_mod.DS41_ARCH
+HF_SECRET_NAME = _cfg_mod.HF_SECRET_NAME
+HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
+L20_CACHE_MOUNT_PATH = _cfg_mod.L20_CACHE_MOUNT_PATH
+L20_CACHE_VOLUME_NAME = _cfg_mod.L20_CACHE_VOLUME_NAME
+MIN_MIXED_REPLAY_RATIO = _cfg_mod.MIN_MIXED_REPLAY_RATIO
+WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
+WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
+assert_no_secrets = _cfg_mod.assert_no_secrets
+
+CostEstimate = _cost_mod.CostEstimate
+VRAMBudget = _cost_mod.VRAMBudget
+enforce_budget_guardrails = _cost_mod.enforce_budget_guardrails
+enforce_vram_budget = _cost_mod.enforce_vram_budget
+estimate_job_cost = _cost_mod.estimate_job_cost
+estimate_vram_budget = _cost_mod.estimate_vram_budget
+format_preflight_banner = _cost_mod.format_preflight_banner
 
 app = modal_sdk.App("ds41-precompute-l20")
+
+_LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
 precompute_image = (
     modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
@@ -69,7 +111,8 @@ precompute_image = (
         "safetensors>=0.4.5",
         "numpy>=1.26.0",
     )
-    .env({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+    .env({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "PYTHONPATH": "/app"})
+    .add_local_dir(str(_THIS_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
 )
 
 weights_volume = modal_sdk.Volume.from_name(WEIGHTS_VOLUME_NAME, create_if_missing=True)
@@ -180,7 +223,6 @@ def build_mixed_replay_schedule(
 ) -> List[Dict[str, Any]]:
     """Deterministically allocate sample IDs across coding, tool-calling, JSON, and general_instruct."""
     validate_domain_mix(domain_mix)
-    rng = np.random.default_rng(seed)
     domains = list(domain_mix.keys())
     counts: Dict[str, int] = {}
     assigned = 0
@@ -204,8 +246,13 @@ def build_mixed_replay_schedule(
         for _ in range(counts[domain]):
             records.append({"sample_id": idx, "domain": domain})
             idx += 1
-    order = rng.permutation(len(records))
-    return [records[int(i)] for i in order]
+    if np is not None:
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(len(records))
+        return [records[int(i)] for i in order]
+    py_rng = random.Random(seed)
+    py_rng.shuffle(records)
+    return records
 
 
 def build_replay_prompts(
@@ -859,7 +906,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) -> int:
     args = parse_args(argv)
     if args.max_steps < 1:
         raise ValueError(f"--max-steps must be >= 1, got {args.max_steps}")
@@ -937,15 +984,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"confirmation and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
-    res = precompute_l20_remote.remote(
-        num_samples=cfg.num_samples,
-        avg_seq_len=cfg.avg_seq_len,
-        shard_size_samples=cfg.shard_size_samples,
-        layers_per_stream_chunk=cfg.layers_per_stream_chunk,
-        max_steps=args.max_steps,
-    )
+    run_ctx = contextlib.nullcontext() if in_modal_run else app.run()
+    with run_ctx:
+        res = precompute_l20_remote.remote(
+            num_samples=cfg.num_samples,
+            avg_seq_len=cfg.avg_seq_len,
+            shard_size_samples=cfg.shard_size_samples,
+            layers_per_stream_chunk=cfg.layers_per_stream_chunk,
+            max_steps=args.max_steps,
+        )
     print(json.dumps(res, indent=2))
     return 0
+
+
+@app.local_entrypoint()
+def modal_entrypoint(
+    num_samples: int = 8000,
+    avg_seq_len: int = 1280,
+    shard_size: int = 200,
+    layers_per_chunk: int = 4,
+    gpu: str = "H200",
+    max_steps: int = 40,
+    prior_tier_spend_usd: float = 0.0,
+    max_budget_usd: float = 0.0,
+    dry_run: bool = False,
+    local_smoke: bool = False,
+    json_output: bool = False,
+) -> None:
+    """Modal CLI entrypoint (`modal run modal/precompute_l20.py ...`)."""
+    argv: List[str] = [
+        "--num-samples",
+        str(num_samples),
+        "--avg-seq-len",
+        str(avg_seq_len),
+        "--shard-size",
+        str(shard_size),
+        "--layers-per-chunk",
+        str(layers_per_chunk),
+        "--gpu",
+        gpu,
+        "--max-steps",
+        str(max_steps),
+        "--prior-tier-spend-usd",
+        str(prior_tier_spend_usd),
+    ]
+    if max_budget_usd > 0.0:
+        argv.extend(["--max-budget-usd", str(max_budget_usd)])
+    if dry_run:
+        argv.append("--dry-run")
+    if local_smoke:
+        argv.append("--local-smoke")
+    if json_output:
+        argv.append("--json")
+    rc = main(argv, in_modal_run=True)
+    if rc != 0:
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":

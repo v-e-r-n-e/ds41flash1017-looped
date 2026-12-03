@@ -25,51 +25,92 @@ Usage (local dry-run & synthetic forward/backward smoke test):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import importlib
 import json
 import math
+import os
 import sys
 import time
+import types
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # optional at parse time for standalone `modal run`
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = str(_THIS_DIR.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from modal._sdk import HAS_REAL_MODAL_SDK, is_remote_launch_allowed, modal_sdk
-from modal.config import (
-    ADAPTER_REPO,
-    BASE_MODEL_REPO,
-    BASE_MODEL_REVISION,
-    CHECKPOINTS_MOUNT_PATH,
-    CHECKPOINTS_VOLUME_NAME,
-    DEFAULT_ADAPTER_VARIANT,
-    DEFAULT_MTP_DOMAIN_MIX,
-    DS41_ARCH,
-    HF_SECRET_NAME,
-    HF_TOKEN_ENV_VAR,
-    L20_CACHE_MOUNT_PATH,
-    L20_CACHE_VOLUME_NAME,
-    STOCK_DSPARK_ACCEPTANCE_REFERENCE,
-    WEIGHTS_MOUNT_PATH,
-    WEIGHTS_VOLUME_NAME,
-    assert_no_secrets,
-)
-from modal.cost import (
-    CostEstimate,
-    VRAMBudget,
-    enforce_budget_guardrails,
-    enforce_vram_budget,
-    estimate_job_cost,
-    estimate_vram_budget,
-    format_preflight_banner,
-)
+
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, and ``cost`` without colliding with third-party ``modal``."""
+    if __package__ in ("modal", "ds41_modal"):
+        pkg = __package__
+    else:
+        existing = sys.modules.get("modal")
+        mfile = getattr(existing, "__file__", None) if existing is not None else None
+        is_local = (
+            existing is not None
+            and mfile is not None
+            and os.path.realpath(str(Path(mfile).resolve().parent)) == os.path.realpath(str(_THIS_DIR))
+        )
+        if is_local:
+            pkg = "modal"
+        else:
+            if "ds41_modal" not in sys.modules:
+                mod = types.ModuleType("ds41_modal")
+                mod.__path__ = [str(_THIS_DIR)]
+                mod.__file__ = str(_THIS_DIR / "__init__.py")
+                mod.__package__ = "ds41_modal"
+                sys.modules["ds41_modal"] = mod
+            pkg = "ds41_modal"
+    return (
+        importlib.import_module(f"{pkg}._sdk"),
+        importlib.import_module(f"{pkg}.config"),
+        importlib.import_module(f"{pkg}.cost"),
+    )
+
+
+_sdk_mod, _cfg_mod, _cost_mod = _import_local_modal_submodules()
+HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
+is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
+modal_sdk = _sdk_mod.modal_sdk
+
+ADAPTER_REPO = _cfg_mod.ADAPTER_REPO
+BASE_MODEL_REPO = _cfg_mod.BASE_MODEL_REPO
+BASE_MODEL_REVISION = _cfg_mod.BASE_MODEL_REVISION
+CHECKPOINTS_MOUNT_PATH = _cfg_mod.CHECKPOINTS_MOUNT_PATH
+CHECKPOINTS_VOLUME_NAME = _cfg_mod.CHECKPOINTS_VOLUME_NAME
+DEFAULT_ADAPTER_VARIANT = _cfg_mod.DEFAULT_ADAPTER_VARIANT
+DEFAULT_MTP_DOMAIN_MIX = _cfg_mod.DEFAULT_MTP_DOMAIN_MIX
+DS41_ARCH = _cfg_mod.DS41_ARCH
+HF_SECRET_NAME = _cfg_mod.HF_SECRET_NAME
+HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
+L20_CACHE_MOUNT_PATH = _cfg_mod.L20_CACHE_MOUNT_PATH
+L20_CACHE_VOLUME_NAME = _cfg_mod.L20_CACHE_VOLUME_NAME
+STOCK_DSPARK_ACCEPTANCE_REFERENCE = _cfg_mod.STOCK_DSPARK_ACCEPTANCE_REFERENCE
+WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
+WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
+assert_no_secrets = _cfg_mod.assert_no_secrets
+
+CostEstimate = _cost_mod.CostEstimate
+VRAMBudget = _cost_mod.VRAMBudget
+enforce_budget_guardrails = _cost_mod.enforce_budget_guardrails
+enforce_vram_budget = _cost_mod.enforce_vram_budget
+estimate_job_cost = _cost_mod.estimate_job_cost
+estimate_vram_budget = _cost_mod.estimate_vram_budget
+format_preflight_banner = _cost_mod.format_preflight_banner
 
 app = modal_sdk.App("ds41-distill-mtp")
+
+_LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
 distill_image = (
     modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
@@ -79,7 +120,8 @@ distill_image = (
         "safetensors>=0.4.5",
         "numpy>=1.26.0",
     )
-    .env({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+    .env({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "PYTHONPATH": "/app"})
+    .add_local_dir(str(_THIS_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
 )
 
 weights_volume = modal_sdk.Volume.from_name(WEIGHTS_VOLUME_NAME, create_if_missing=True)
@@ -1359,7 +1401,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) -> int:
     args = parse_args(argv)
     if args.max_steps < 1:
         raise ValueError(f"--max-steps must be >= 1, got {args.max_steps}")
@@ -1447,25 +1489,83 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"confirmation and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
-    phase_a_res = extract_mtp_teacher_logits_remote.remote(
-        adapter_variant=cfg.adapter_variant,
-        loop_depth=cfg.loop_depth,
-        top_k_logits=cfg.top_k_logits,
-        loopcd_omega=cfg.loopcd_omega,
-    )
-    phase_b_res = distill_mtp_remote.remote(
-        adapter_variant=cfg.adapter_variant,
-        max_steps=cfg.max_steps,
-        learning_rate=cfg.learning_rate,
-        temperature=cfg.temperature,
-        kl_weight=cfg.kl_weight,
-        ce_weight=cfg.ce_weight,
-        mtp_k=cfg.mtp_k,
-        horizon_decay=cfg.horizon_decay,
-        checkpoint_every=cfg.checkpoint_every,
-    )
+    run_ctx = contextlib.nullcontext() if in_modal_run else app.run()
+    with run_ctx:
+        phase_a_res = extract_mtp_teacher_logits_remote.remote(
+            adapter_variant=cfg.adapter_variant,
+            loop_depth=cfg.loop_depth,
+            top_k_logits=cfg.top_k_logits,
+            loopcd_omega=cfg.loopcd_omega,
+        )
+        phase_b_res = distill_mtp_remote.remote(
+            adapter_variant=cfg.adapter_variant,
+            max_steps=cfg.max_steps,
+            learning_rate=cfg.learning_rate,
+            temperature=cfg.temperature,
+            kl_weight=cfg.kl_weight,
+            ce_weight=cfg.ce_weight,
+            mtp_k=cfg.mtp_k,
+            horizon_decay=cfg.horizon_decay,
+            checkpoint_every=cfg.checkpoint_every,
+        )
     print(json.dumps({"phase_a": phase_a_res, "phase_b": phase_b_res}, indent=2))
     return 0
+
+
+@app.local_entrypoint()
+def modal_entrypoint(
+    adapter_variant: str = DEFAULT_ADAPTER_VARIANT,
+    loop_depth: int = 2,
+    top_k: int = 128,
+    temperature: float = 1.5,
+    kl_weight: float = 0.85,
+    ce_weight: float = 0.15,
+    max_steps: int = 1500,
+    checkpoint_every: int = 250,
+    gpu: str = "H200",
+    num_gpus: int = 1,
+    prior_tier_spend_usd: float = 0.0,
+    max_budget_usd: float = 0.0,
+    dry_run: bool = False,
+    local_smoke: bool = False,
+    json_output: bool = False,
+) -> None:
+    """Modal CLI entrypoint (`modal run modal/distill_mtp.py ...`)."""
+    argv: List[str] = [
+        "--adapter-variant",
+        adapter_variant,
+        "--loop-depth",
+        str(loop_depth),
+        "--top-k",
+        str(top_k),
+        "--temperature",
+        str(temperature),
+        "--kl-weight",
+        str(kl_weight),
+        "--ce-weight",
+        str(ce_weight),
+        "--max-steps",
+        str(max_steps),
+        "--checkpoint-every",
+        str(checkpoint_every),
+        "--gpu",
+        gpu,
+        "--num-gpus",
+        str(num_gpus),
+        "--prior-tier-spend-usd",
+        str(prior_tier_spend_usd),
+    ]
+    if max_budget_usd > 0.0:
+        argv.extend(["--max-budget-usd", str(max_budget_usd)])
+    if dry_run:
+        argv.append("--dry-run")
+    if local_smoke:
+        argv.append("--local-smoke")
+    if json_output:
+        argv.append("--json")
+    rc = main(argv, in_modal_run=True)
+    if rc != 0:
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":

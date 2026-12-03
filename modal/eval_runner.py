@@ -26,52 +26,87 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import contextlib
+import importlib
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = str(_THIS_DIR.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from modal._sdk import HAS_REAL_MODAL_SDK, is_remote_launch_allowed, modal_sdk
-from modal.config import (
-    ADAPTER_REPO,
-    BASE_MODEL_REPO,
-    BASE_MODEL_REVISION,
-    CANONICAL_SERVED_MODEL,
-    CHAT_TEMPLATE_THINKING_KEY,
-    CHECKPOINTS_MOUNT_PATH,
-    CHECKPOINTS_VOLUME_NAME,
-    DEFAULT_ADAPTER_VARIANT,
-    FLARE_IMAGE,
-    FLARE_REPO,
-    FLARE_REVISION,
-    HF_SECRET_NAME,
-    HF_TOKEN_ENV_VAR,
-    RESULTS_MOUNT_PATH,
-    RESULTS_VOLUME_NAME,
-    WEIGHTS_MOUNT_PATH,
-    WEIGHTS_VOLUME_NAME,
-    assert_no_secrets,
-)
-from modal.cost import (
-    CostEstimate,
-    VRAMBudget,
-    enforce_budget_guardrails,
-    enforce_vram_budget,
-    estimate_job_cost,
-    estimate_vram_budget,
-    format_preflight_banner,
-)
+
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, and ``cost`` without colliding with third-party ``modal``."""
+    if __package__ in ("modal", "ds41_modal"):
+        pkg = __package__
+    else:
+        existing = sys.modules.get("modal")
+        mfile = getattr(existing, "__file__", None) if existing is not None else None
+        is_local = (
+            existing is not None
+            and mfile is not None
+            and os.path.realpath(str(Path(mfile).resolve().parent)) == os.path.realpath(str(_THIS_DIR))
+        )
+        if is_local:
+            pkg = "modal"
+        else:
+            if "ds41_modal" not in sys.modules:
+                mod = types.ModuleType("ds41_modal")
+                mod.__path__ = [str(_THIS_DIR)]
+                mod.__file__ = str(_THIS_DIR / "__init__.py")
+                mod.__package__ = "ds41_modal"
+                sys.modules["ds41_modal"] = mod
+            pkg = "ds41_modal"
+    return (
+        importlib.import_module(f"{pkg}._sdk"),
+        importlib.import_module(f"{pkg}.config"),
+        importlib.import_module(f"{pkg}.cost"),
+    )
+
+
+_sdk_mod, _cfg_mod, _cost_mod = _import_local_modal_submodules()
+HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
+is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
+modal_sdk = _sdk_mod.modal_sdk
+
+ADAPTER_REPO = _cfg_mod.ADAPTER_REPO
+BASE_MODEL_REPO = _cfg_mod.BASE_MODEL_REPO
+BASE_MODEL_REVISION = _cfg_mod.BASE_MODEL_REVISION
+CANONICAL_SERVED_MODEL = _cfg_mod.CANONICAL_SERVED_MODEL
+CHAT_TEMPLATE_THINKING_KEY = _cfg_mod.CHAT_TEMPLATE_THINKING_KEY
+CHECKPOINTS_MOUNT_PATH = _cfg_mod.CHECKPOINTS_MOUNT_PATH
+CHECKPOINTS_VOLUME_NAME = _cfg_mod.CHECKPOINTS_VOLUME_NAME
+DEFAULT_ADAPTER_VARIANT = _cfg_mod.DEFAULT_ADAPTER_VARIANT
+FLARE_IMAGE = _cfg_mod.FLARE_IMAGE
+FLARE_REPO = _cfg_mod.FLARE_REPO
+FLARE_REVISION = _cfg_mod.FLARE_REVISION
+HF_SECRET_NAME = _cfg_mod.HF_SECRET_NAME
+HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
+RESULTS_MOUNT_PATH = _cfg_mod.RESULTS_MOUNT_PATH
+RESULTS_VOLUME_NAME = _cfg_mod.RESULTS_VOLUME_NAME
+WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
+WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
+assert_no_secrets = _cfg_mod.assert_no_secrets
+
+CostEstimate = _cost_mod.CostEstimate
+VRAMBudget = _cost_mod.VRAMBudget
+enforce_budget_guardrails = _cost_mod.enforce_budget_guardrails
+enforce_vram_budget = _cost_mod.enforce_vram_budget
+estimate_job_cost = _cost_mod.estimate_job_cost
+estimate_vram_budget = _cost_mod.estimate_vram_budget
+format_preflight_banner = _cost_mod.format_preflight_banner
 
 app = modal_sdk.App("ds41-eval-runner")
 
@@ -88,6 +123,7 @@ eval_vllm_image = (
     modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
     .pip_install("vllm>=0.6.6", *_EVAL_CLIENT_PACKAGES)
     .env({"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "PYTHONPATH": _CONTAINER_APP_DIR})
+    .add_local_dir(str(_THIS_DIR), f"{_CONTAINER_APP_DIR}/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
     .add_local_dir(str(Path(_REPO_ROOT) / "eval"), f"{_CONTAINER_APP_DIR}/eval", ignore=_LOCAL_DIR_IGNORE)
     .add_local_dir(str(Path(_REPO_ROOT) / "flare"), f"{_CONTAINER_APP_DIR}/flare", ignore=_LOCAL_DIR_IGNORE)
 )
@@ -96,6 +132,7 @@ eval_flare_image = (
     modal_sdk.Image.from_registry(FLARE_IMAGE, add_python="3.11")
     .pip_install(*_EVAL_CLIENT_PACKAGES)
     .env({"PYTHONPATH": _CONTAINER_APP_DIR})
+    .add_local_dir(str(_THIS_DIR), f"{_CONTAINER_APP_DIR}/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
     .add_local_dir(str(Path(_REPO_ROOT) / "eval"), f"{_CONTAINER_APP_DIR}/eval", ignore=_LOCAL_DIR_IGNORE)
     .add_local_dir(str(Path(_REPO_ROOT) / "flare"), f"{_CONTAINER_APP_DIR}/flare", ignore=_LOCAL_DIR_IGNORE)
 )
@@ -569,9 +606,25 @@ def collect_eval_results_summary(
                         "mean_reasoning_tokens": tval.get("mean_reasoning_tokens"),
                         "seconds_per_solved": tval.get("seconds_per_solved"),
                     }
+        std_summary = std.get("summary") if isinstance(std.get("summary"), dict) else {}
+        overall_acc = std.get("overall_accuracy")
+        if overall_acc is None:
+            overall_acc = std_summary.get("mean_accuracy")
+        mean_reasoning = (
+            std.get("mean_reasoning_tokens")
+            if std.get("mean_reasoning_tokens") is not None
+            else std_summary.get("mean_reasoning_tokens")
+        )
+        mean_sec_per_solved = (
+            std.get("mean_seconds_per_solved")
+            if std.get("mean_seconds_per_solved") is not None
+            else std_summary.get("mean_seconds_per_solved")
+        )
         metrics["inspect_evals"] = {
             "tasks": tasks_summary,
-            "overall_accuracy": std.get("overall_accuracy"),
+            "overall_accuracy": overall_acc,
+            "mean_reasoning_tokens": mean_reasoning,
+            "mean_seconds_per_solved": mean_sec_per_solved,
             "log_dir": std.get("log_dir"),
         }
 
@@ -932,7 +985,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) -> int:
     args = parse_args(argv)
     if args.max_steps < 1:
         raise ValueError(f"--max-steps must be >= 1, got {args.max_steps}")
@@ -1015,18 +1068,94 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"confirmation and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
-    res = remote_fn.remote(
-        server_spec,
-        eval_cmd,
-        max_steps=cfg.max_steps,
-        profile_name=cfg.resolved_profile_name(),
-        port=cfg.port,
-        startup_timeout_s=cfg.startup_timeout_s,
-    )
+    run_ctx = contextlib.nullcontext() if in_modal_run else app.run()
+    with run_ctx:
+        res = remote_fn.remote(
+            server_spec,
+            eval_cmd,
+            max_steps=cfg.max_steps,
+            profile_name=cfg.resolved_profile_name(),
+            port=cfg.port,
+            startup_timeout_s=cfg.startup_timeout_s,
+        )
     local_summary_path = download_results(res, Path(cfg.output_dir) / cfg.resolved_profile_name())
     res["local_summary_path"] = str(local_summary_path)
     print(json.dumps(res, indent=2))
     return 0 if res.get("passed", False) else 1
+
+
+@app.local_entrypoint()
+def modal_entrypoint(
+    eval_profile: str = "flare_loop",
+    profile_name: str = "",
+    loop_depth: int = 0,
+    loopcd_omega: float = 0.0,
+    adapter_variant: str = DEFAULT_ADAPTER_VARIANT,
+    use_distilled_mtp: bool = False,
+    suite: str = "all",
+    inspect_tasks: str = "",
+    inspect_limit: int = 0,
+    inspect_epochs: int = 0,
+    inspect_log_dir: str = "",
+    output_dir: str = "results/modal_ab",
+    gpu: str = "H200",
+    num_gpus: int = 4,
+    max_hours: float = 1.5,
+    max_steps: int = 104,
+    startup_timeout: float = 900.0,
+    prior_tier_spend_usd: float = 0.0,
+    max_budget_usd: float = 0.0,
+    dry_run: bool = False,
+    json_output: bool = False,
+) -> None:
+    """Modal CLI entrypoint (`modal run modal/eval_runner.py --eval-profile stock ...`)."""
+    argv: List[str] = [
+        "--profile",
+        eval_profile,
+        "--loopcd-omega",
+        str(loopcd_omega),
+        "--adapter-variant",
+        adapter_variant,
+        "--suite",
+        suite,
+        "--output-dir",
+        output_dir,
+        "--gpu",
+        gpu,
+        "--num-gpus",
+        str(num_gpus),
+        "--max-hours",
+        str(max_hours),
+        "--max-steps",
+        str(max_steps),
+        "--startup-timeout",
+        str(startup_timeout),
+        "--prior-tier-spend-usd",
+        str(prior_tier_spend_usd),
+    ]
+    if profile_name:
+        argv.extend(["--profile-name", profile_name])
+    if loop_depth > 0:
+        argv.extend(["--loop-depth", str(loop_depth)])
+    if use_distilled_mtp:
+        argv.append("--use-distilled-mtp")
+    if inspect_tasks:
+        argv.extend(["--inspect-tasks", inspect_tasks])
+    if inspect_limit > 0:
+        argv.extend(["--inspect-limit", str(inspect_limit)])
+    if inspect_epochs > 0:
+        argv.extend(["--inspect-epochs", str(inspect_epochs)])
+    if inspect_log_dir:
+        argv.extend(["--inspect-log-dir", inspect_log_dir])
+    if max_budget_usd > 0.0:
+        argv.extend(["--max-budget-usd", str(max_budget_usd)])
+    if dry_run:
+        argv.append("--dry-run")
+    if json_output:
+        argv.append("--json")
+    rc = main(argv, in_modal_run=True)
+    if rc != 0:
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":

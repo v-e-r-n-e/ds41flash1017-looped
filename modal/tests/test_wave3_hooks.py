@@ -23,9 +23,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from modal.config import RESULTS_MOUNT_PATH, RESULTS_VOLUME_NAME
+from modal._sdk import _StubApp
 from modal.distill_mtp import (
+    app as distill_app,
     build_teacher_shard_plan,
     cosine_lr_schedule,
+    distill_image,
     resolve_mtp_paths,
 )
 from modal.eval_runner import (
@@ -33,7 +36,9 @@ from modal.eval_runner import (
     EvalRunnerConfig,
     ServerStartupError,
     _probe_models_endpoint,
+    app as eval_app,
     build_eval_harness_command,
+    collect_eval_results_summary,
     download_results,
     eval_flare_image,
     eval_vllm_image,
@@ -42,9 +47,15 @@ from modal.eval_runner import (
     run_vllm_eval_endpoint_remote,
 )
 from modal.precompute_l20 import (
+    app as precompute_app,
     build_mixed_replay_schedule,
     build_replay_prompts,
     compute_layer_chunks,
+    precompute_image,
+)
+from modal.volume_stage import (
+    app as volume_stage_app,
+    staging_image,
 )
 
 
@@ -624,6 +635,104 @@ class TestWave3PrecomputeAndDistillHelpers(unittest.TestCase):
         self.assertEqual(plan["num_shards"], 2)
         self.assertEqual(plan["shards"][0]["l20_shard"], "l20_shard_00000.safetensors")
         self.assertEqual(plan["shards"][0]["teacher_shard"], "teacher_shard_00000.safetensors")
+
+
+class TestModal170HydrationAndInspectSchema(unittest.TestCase):
+    def test_collect_eval_results_summary_matches_inspect_suite_schema(self) -> None:
+        """Verify collect_eval_results_summary parses real eval/suites/inspect_suite.py JSON schema."""
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "stock_t1"
+            (profile_dir / "inspect").mkdir(parents=True, exist_ok=True)
+            real_schema_payload = {
+                "metadata": {"profile_name": "stock_t1", "model": "DeepSeek-V4.1-Flash", "loop_depth": 1},
+                "suites": {
+                    "standard": {
+                        "suite": "standard",
+                        "log_dir": str(profile_dir / "inspect"),
+                        "summary": {
+                            "tasks_completed": 5,
+                            "mean_accuracy": 0.784,
+                            "mean_reasoning_tokens": 2450.5,
+                            "mean_seconds_per_solved": 11.75,
+                        },
+                        "tasks": {
+                            "gpqa_diamond": {
+                                "accuracy": 0.76,
+                                "samples": 198,
+                                "mean_reasoning_tokens": 3200.0,
+                                "seconds_per_solved": 15.4,
+                            },
+                            "aime2025": {
+                                "accuracy": 0.80,
+                                "samples": 30,
+                                "mean_reasoning_tokens": 5100.0,
+                                "seconds_per_solved": 24.0,
+                            },
+                            "ifeval": {
+                                "accuracy": 0.85,
+                                "samples": 541,
+                                "mean_reasoning_tokens": 350.0,
+                                "seconds_per_solved": 1.8,
+                            },
+                        },
+                    }
+                },
+            }
+            (profile_dir / "stock_t1_eval.json").write_text(
+                json.dumps(real_schema_payload, indent=2), encoding="utf-8"
+            )
+            (profile_dir / "inspect" / "gpqa_diamond.eval").write_bytes(b"PK\x03\x04test")
+
+            collected = collect_eval_results_summary(profile_dir, "stock_t1")
+            self.assertTrue(collected["summary_json_found"])
+            ie = collected["metrics"]["inspect_evals"]
+            self.assertAlmostEqual(ie["overall_accuracy"], 0.784)
+            self.assertAlmostEqual(ie["mean_reasoning_tokens"], 2450.5)
+            self.assertAlmostEqual(ie["mean_seconds_per_solved"], 11.75)
+            self.assertAlmostEqual(ie["tasks"]["gpqa_diamond"]["accuracy"], 0.76)
+            self.assertAlmostEqual(ie["tasks"]["aime2025"]["accuracy"], 0.80)
+            self.assertIn("inspect/gpqa_diamond.eval", collected["download_results"]["inspect_eval_archives"])
+
+    def test_ds41_modal_mounted_in_all_tier1_images_and_local_entrypoints_registered(self) -> None:
+        for name, img in (
+            ("staging_image", staging_image),
+            ("precompute_image", precompute_image),
+            ("distill_image", distill_image),
+            ("eval_vllm_image", eval_vllm_image),
+            ("eval_flare_image", eval_flare_image),
+        ):
+            steps_joined = " ".join(getattr(img, "steps", []))
+            self.assertIn("->/app/ds41_modal", steps_joined, f"{name} missing /app/ds41_modal mount: {steps_joined}")
+            self.assertIn("PYTHONPATH", steps_joined, f"{name} missing PYTHONPATH env: {steps_joined}")
+
+        for name, modal_app in (
+            ("volume_stage", volume_stage_app),
+            ("precompute_l20", precompute_app),
+            ("distill_mtp", distill_app),
+            ("eval_runner", eval_app),
+        ):
+            # StubApp records local_entrypoints; real Modal App stores them internally
+            if isinstance(modal_app, _StubApp):
+                self.assertIn("modal_entrypoint", modal_app.local_entrypoints, f"{name} missing @app.local_entrypoint")
+                with modal_app.run() as active:
+                    self.assertIs(active, modal_app)
+
+    def test_tier1_apps_use_app_run_hydration_context(self) -> None:
+        for rel in (
+            "modal/volume_stage.py",
+            "modal/precompute_l20.py",
+            "modal/distill_mtp.py",
+            "modal/eval_runner.py",
+        ):
+            src = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("app.run()", src, f"{rel} must hydrate via app.run()")
+            self.assertIn("@app.local_entrypoint()", src, f"{rel} missing @app.local_entrypoint()")
+
+    def test_sdk_preserves_local_modal_config_when_local_modal_loaded(self) -> None:
+        import modal.config as local_cfg
+
+        self.assertEqual(local_cfg.ADAPTER_REPO, "sliderforthewin/Looped-DeepSeek-V4.1-Flash")
+        self.assertEqual(local_cfg.RESULTS_VOLUME_NAME, "dsv41-eval-results")
 
 
 if __name__ == "__main__":
