@@ -243,6 +243,8 @@ def sample_randomized_depth(
     depth_probs: Tuple[float, float, float] = (0.15, 0.50, 0.35),
 ) -> int:
     """Sample recurrent depth T in {1, 2, 3}."""
+    if hasattr(rng, "choices"):
+        return int(rng.choices([1, 2, 3], weights=list(depth_probs), k=1)[0])
     if hasattr(rng, "choice"):
         return int(rng.choice([1, 2, 3], p=list(depth_probs)))
     r = rng.random()
