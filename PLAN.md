@@ -31,7 +31,7 @@ NVIDIA Flare (`NVIDIA/flare-local-inference`) splits offline model preparation (
 ### Required Flare Changes (`flare/`)
 
 1. **Static Unrolled CUDA Graphs (`T=1`, `T=2`, optional `T=3`):**
-   - `T=1`: identical to stock `L0–L39` (bit-exact when `T=1` skips adapters, ideal for `Dictator` polisher `:8003` and `Buddy` `:8040`).
+   - `T=1`: identical to stock `L0–L39` (bit-exact when `T=1` skips adapters, ideal for low-latency / non-thinking `chat_template_kwargs.enable_thinking: false` API traffic).
    - `T=2`: static 52-layer unroll captured into a single CUDA graph:
      `L0–L23 → Anchor a → L24–L35[SWA slot 0] → EntryGate(a, h) → L24–L35[SWA slot 1 + Core LoRA] → [optional LoopCD] → L36–L39[+ Coda LoRA] → LM Head`
    - Route `T` per request via `extra_body` / `reasoning_effort` or model alias (`DeepSeek-V4.1-Flash` vs `DeepSeek-V4.1-Flash-Loop`) so trivial requests pay zero loop overhead.
@@ -65,19 +65,19 @@ Each tier has a hard **go/no-go gate** before spending on the next tier.
   1. Port recurrent depth (`T=1` and `T=2` CUDA graphs + isolated SWA slots) into a forked `flare-local-inference` and package `sliderforthewin/Looped-DeepSeek-V4.1-Flash` (`R5-A@300`).
   2. Stand up an automated **eval harness** (`eval/`) covering:
      - LiveCodeBench v6 (33-problem split + 104-problem expanded split, 32k cap)
-     - Non-coding regression checks (Majordomo tool-calling & auto-approver safety suite, JSON/structured output, `Dictator` polishing quality)
+     - Non-coding production regression checks (tool-calling JSON schema validity, non-thinking `chat_template_kwargs.enable_thinking: false` instruction/formatting fidelity, and prompt-injection / unsafe tool-execution safety gate)
      - Speed & wall-clock harness (C1/C4/C8 decode tok/s, TTFT, DSpark MTP acceptance rate, mean `<think>` tokens, **total wall-clock seconds per solved problem**).
   3. Run a fast **1×–2× H200 Modal job** (`~$100–$200`):
      - Precompute frozen `L0–L20` states (`40 KB/token`) for a ~5k–10k mixed replay set (coding + tool-calling + JSON + general chat) onto a persistent Modal Volume.
      - Distill the **DSpark K=7 MTP head** on looped `R5-A@300` logits (`~$50–$100`).
-     - Optionally run a 1,000-step mixed-replay SFT polish to confirm zero regression on tool-calling/dictation.
+     - Optionally run a 1,000-step mixed-replay SFT pass to confirm zero regression on tool-calling and non-thinking instruction/formatting fidelity.
   4. Validate on Modal 4-GPU first, then stage a rollback-safe `use-model-ds41-loop-flare.sh` profile for an owner-approved quiet-window benchmark on `llm-hub`.
 
 - **Tier 1 Go/No-Go Gate (must pass before Tier 2):**
   - `T=1` mode is bit-exact (or `<1e-3` logit diff) and within `±2%` of stock `ds41-flare` tok/s.
   - `T=2` mode matches or beats Jason's `R5-A@300` accuracy (`≥84%` on LCB all33, `≥84%` on Hardest 13).
   - After DSpark MTP distillation, `T=2` single-stream decode is `≥450 tok/s` on `llm-hub` (vs `678` stock) so that `-27%` shorter `<think>` chains yield **equal or faster wall-clock time per answer** than stock `ds41-flare`.
-  - Zero regressions on Majordomo auto-approver safety (`0/26` false allows) and tool-call schema validity.
+  - Zero regressions on prompt-injection / unsafe tool-execution safety (`0/26` unsafe allows), tool-calling JSON schema validity, and non-thinking instruction/formatting fidelity.
 
 ---
 
@@ -92,7 +92,7 @@ Each tier has a hard **go/no-go gate** before spending on the next tier.
      - **Pass-conditioned MoE router adaptation:** Add lightweight pass-indexed biases/LoRA to the MoE router gates in `L24–L35`. This allows pass 2 (and pass 3) to route tokens to **different specialist experts** than pass 1—doubling effective active expert diversity per token without adding routed expert weights.
      - **Pass-specific step embeddings & per-pass workspace gates:** Give pass 1 (draft), pass 2 (verify), and pass 3 (refine) distinct roles so `T=3` strictly improves over `T=2` (fixing `R5-A`'s `84.8% → 81.8%` drop at `T=3`).
   2. **Stage 1 — Scaled Mixed SFT (2,500–5,000 steps, `~$250–$450`):**
-     - 30k–60k curated traces (hard competitive coding, SWE-bench / multi-file repo diffs, Olympiad math, multi-turn agentic tool use, long-context retrieval up to 32k–64k, plus 15% general/polisher replay) using precomputed `L0–L20` states on the Modal Volume.
+     - 30k–60k curated traces (hard competitive coding, SWE-bench / multi-file repo diffs, Olympiad math, multi-turn agentic tool use, long-context retrieval up to 32k–64k, plus 15% general chat/instruction replay) using precomputed `L0–L20` states on the Modal Volume.
      - Train jointly across randomized depth $T \in \{1, 2, 3\}$ with per-depth loss weighting.
   3. **Stage 2 — RLVR (GRPO / DAPO) with Length-Efficiency Reward (`~$600–$1,600`):**
      - Verifiable reward suites: LiveCodeBench + CodeContests unit tests, SWE-bench Verified/Lite patch-test verifiers, AIME/Omni-MATH verifiers, and synthetic/real tool-call & JSON-schema verifiers.
@@ -106,13 +106,13 @@ Each tier has a hard **go/no-go gate** before spending on the next tier.
   - LiveCodeBench v6 (104-problem expanded suite): `+12–18 pts` over stock full-precision DS4.1-Flash (and `+25–30 pts` on Hard).
   - Monotonic depth scaling: `T=3 > T=2 > T=1` on hard coding/math/SWE tasks.
   - `-35%` to `-45%` fewer `<think>` tokens → **~15–25% faster wall-clock time per solved problem** than stock 1-pass `ds41-flare`, with ~40% lower KV cache footprint.
-  - Measurable lift on SWE-bench Verified-mini and Majordomo multi-step tool/browser planning tasks with `0` safety regressions.
+  - Measurable lift on SWE-bench Verified-mini and multi-step agentic tool/browser planning tasks with `0` safety regressions.
 
 ---
 
 ### Tier 3 — Frontier Custom (`~$5,000+` Modal)
 
-**Objective:** Push the architecture to its ceiling for a bespoke local frontier model tailored to verne's exact coding, agentic, and household workloads.
+**Objective:** Push the architecture to its ceiling for a bespoke local frontier model tailored to verne's exact coding, agentic, and production serving workloads.
 
 - **Upgrades over Tier 2:**
   1. **Loop-span architectural sweep (`L21–L35` vs `L24–L35` vs staggered dual-loop):** Test looping 14–15 consumer layers (or two staggered 8-layer blocks) on `8× H200` / `8× B200` to maximize accuracy-per-millisecond.
@@ -130,5 +130,5 @@ Each tier has a hard **go/no-go gate** before spending on the next tier.
 | 2 | Fork NVIDIA Flare + implement `T=1`/`T=2` CUDA graphs & isolated SWA KV slots | $0 (eng) | Prefix-cache collision or SWA corruption → unit-test 1-pass bit-exactness & multi-turn KV isolation before any benchmark |
 | 3 | Package `R5-A@300` for Flare + measure DSpark K=7 acceptance drop | ~$30 | MTP acceptance drop wipes out speed → run DSpark distillation on Modal (`~$75`) and re-measure |
 | 4 | **Gate 1 review with verne** (approve Tier 2 spend & optional `llm-hub` quiet-window test) | — | Never swap live `llm-hub` without explicit owner approval |
-| 5 | Tier 2: Modal `L0–L20` precompute → 300M–600M router-adapted SFT → RLVR + length reward → DSpark distill | ~$1k–$2.5k | Coding overfitting hurts Majordomo/Dictator → enforce 15% mixed replay + mandatory tool/safety/polisher gate |
-| 6 | **Gate 2 review & production cutover** on `llm-hub` (keeping `ds41-flare` stock for 1-command rollback) | — | Watchdog/RAM regression → test `use-model.sh` clean reload, verify `<350 GiB` host RAM, run all 9 `verify.py` + `rig-polisher` + `rig-public` gates |
+| 5 | Tier 2: Modal `L0–L20` precompute → 300M–600M router-adapted SFT → RLVR + length reward → DSpark distill | ~$1k–$2.5k | Coding overfitting hurts non-coding API traffic → enforce 15% mixed replay + mandatory tool-schema, safety (`0/26`), and non-thinking formatting gate |
+| 6 | **Gate 2 review & production cutover** on `llm-hub` (keeping `ds41-flare` stock for 1-command rollback) | — | Watchdog/RAM regression → test `use-model.sh` clean reload, verify `<350 GiB` host RAM, run all 9 `verify.py` + `rig-public` gates |

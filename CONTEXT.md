@@ -10,11 +10,9 @@ Snapshot extracted from `~/dev/tools/life-os` on **2026-12-03** (commit `b85232c
 - **CPU & Host RAM:** 64-core Zen 5 Threadripper PRO, 384 GiB ECC DDR5 RAM (~`188.8 GiB` RAM-resident Engram tables + `112 GiB` Flare host prefix cache = `98.8 GiB` usable / `196,222` slots + `~57 GiB` free host RAM).
 - **Storage:** `/mnt/models` (`483 GiB` free as of 2026-11-28), `/home/llm-hub/hf-cache` (already holds `deepseek-ai/DeepSeek-V4.1-Flash-1017` snapshot), `/mnt/archive1` & `/mnt/archive2` (`7.3 TiB` free each).
 - **Co-resident services (must not be disrupted or starved):**
-  - `:8000` Main LLM (`DeepSeek-V4.1-Flash`, canonical served name)
+  - `:8000` Main LLM (`DeepSeek-V4.1-Flash`, canonical served name; serves both thinking and low-latency non-thinking `chat_template_kwargs.enable_thinking: false` API traffic)
   - `:8002` Qwen3-ASR-1.7B Hybrid INT8 (CPU, 48 threads, `0 MiB` GPU VRAM, ~430 ms release→final)
   - `:8012` Parakeet-0.6B INT8 sherpa-onnx (CPU, `0 MiB` GPU VRAM)
-  - `:8003` Polisher proxy (`Dictator` cleanup; uses `chat_template_kwargs.enable_thinking`)
-  - `:8040` `Buddy` kids' voice companion proxy
   - `rig-public` (LiteLLM proxy, public entry, Gatus status page)
 
 ---
@@ -68,7 +66,6 @@ From `life-os/ops/rig/ds41/README.md` (2026-11-27, after PCIe P2P/RO + CPU ASR m
 - **DSpark K=7 draft acceptance (vLLM 1017 reference):** prose `16–19%`, new code `66–75%`, rewriting `94.5%`, JSON `42–44%`.
 - **Mandatory rig health gates before declaring a profile healthy:**
   - `ops/rig/ds41/verify.py` (9 gates)
-  - `rig-polisher.sh verify`
   - `rig-public.sh verify` (11 gates)
   - Simultaneous `:8000` / `:8002` / `:8012` checks
 
@@ -89,5 +86,5 @@ From `life-os/ops/rig/ds41/README.md` (2026-11-27, after PCIe P2P/RO + CPU ASR m
 
 1. **`llm-hub` is a render target:** Code is committed in `life-os` and pushed via `ops/deploy/sync-rig.sh`; never hand-edit files on `llm-hub`.
 2. **Explicit approval required** before flipping live checkpoint, quant, or serving engine on `llm-hub`.
-3. **Bulk/experimental work yields to live household use** (`Majordomo`, `Dictator`, `Buddy`).
+3. **Bulk/experimental work yields to live production traffic** (interactive low-latency / non-thinking API traffic and agentic workloads on `:8000`).
 4. **Compare apples-to-apples:** Measure workload-specific delivered throughput, acceptance rate, AND wall-clock seconds per solved problem—never substitute synthetic peak numbers.
