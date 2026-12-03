@@ -15,10 +15,12 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+import io
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import re
 import statistics
 import subprocess
@@ -218,8 +220,15 @@ def _normalize_split_name(split: str) -> str:
     return aliases.get(s, s)
 
 
+class _RestrictedUnpickler(pickle.Unpickler):
+    """Restricted unpickler forbidding all global/class imports (primitives only)."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        raise pickle.UnpicklingError(f"Global '{module}.{name}' is forbidden")
+
+
 def _decode_test_cases(raw: Any) -> List[TestCase]:
-    """Safely decode LiveCodeBench test_cases (JSON list, JSON string, or base64+zlib JSON)."""
+    """Safely decode LiveCodeBench test_cases (JSON list, JSON string, or base64+zlib+[restricted-pickle] JSON)."""
     if raw is None:
         return []
     parsed = raw
@@ -230,14 +239,18 @@ def _decode_test_cases(raw: Any) -> List[TestCase]:
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError:
-            # Try base64 -> zlib -> UTF-8 JSON (used by some LCB exports; never pickle)
+            # Official LiveCodeBench `private_test_cases` uses base64 -> zlib -> (UTF-8 JSON or primitive-only pickled JSON string)
             try:
                 blob = base64.b64decode(stripped)
                 try:
                     blob = zlib.decompress(blob)
                 except zlib.error:
                     pass
-                parsed = json.loads(blob.decode("utf-8"))
+                try:
+                    parsed = json.loads(blob.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    unpickled = _RestrictedUnpickler(io.BytesIO(blob)).load()
+                    parsed = json.loads(unpickled) if isinstance(unpickled, str) else unpickled
             except Exception as exc:
                 raise ValueError(f"Unsupported test_cases encoding: {exc}") from exc
 
