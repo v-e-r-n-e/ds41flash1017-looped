@@ -16,11 +16,80 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # optional at parse time for standalone `modal run`
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
 from .config import DS41_ARCH, ModelArchitecture
+from .weights_io import (
+    DEFAULT_CORE_TARGET_MODULES,
+    build_canonical_loop_json,
+    discover_layer_lora_targets,
+    export_loop_adapter_checkpoint,
+)
+
+
+@dataclass(frozen=True)
+class Tier1PilotAdapterConfig:
+    """Configuration for Tier 1 custom looped SFT pilot (R5-A-compatible ~35M–90M params)."""
+
+    lora_rank: int = 16               # r in [8, 32] -> ~35M..75M params
+    lora_alpha: float = 32.0
+    max_depth: int = 2                # T in {1, 2}
+    loopcd_omega: float = 0.0
+    pass_conditioned_router: bool = False
+    router_lora_rank: int = 0
+    router_lora_alpha: float = 0.0
+    enforce_t1_stock_parity: bool = True
+
+    def validate(self) -> None:
+        if not (4 <= self.lora_rank <= 64):
+            raise ValueError(
+                f"Tier 1 pilot lora_rank must be in [4, 64], got {self.lora_rank}"
+            )
+        if self.max_depth < 2 or self.max_depth > 3:
+            raise ValueError(f"Tier 1 pilot max_depth must be in [2, 3], got {self.max_depth}")
+
+
+def estimate_tier1_pilot_adapter_params(
+    cfg: Tier1PilotAdapterConfig,
+    arch: ModelArchitecture = DS41_ARCH,
+) -> Dict[str, Any]:
+    """Compute exact full-scale trainable parameter count for a Tier 1 custom looped adapter."""
+    h = arch.hidden_size
+    q_dim = arch.num_attention_heads * arch.head_dim
+    kv_dim = arch.num_kv_heads * arch.head_dim
+    i_moe = arch.moe_intermediate_size
+
+    per_layer_per_rank = (
+        (h + q_dim)
+        + (h + kv_dim)
+        + (h + kv_dim)
+        + (q_dim + h)
+        + (h + i_moe)
+        + (h + i_moe)
+        + (i_moe + h)
+    )
+    # Shared Core LoRA (R5-A layout: 1 Core LoRA shared across passes p>=1) + Coda LoRA
+    core_lora_params = arch.num_loop_core_layers * per_layer_per_rank * cfg.lora_rank
+    coda_lora_params = arch.num_coda_layers * per_layer_per_rank * cfg.lora_rank
+    # Canonical 4-stream gated RMSNorm EntryGate: gamma_gate [4, D] + norm_weight [4, D]
+    entry_params = 2 * arch.hc_streams * h
+    total_params = core_lora_params + coda_lora_params + entry_params
+    return {
+        "core_lora_params": core_lora_params,
+        "coda_lora_params": coda_lora_params,
+        "router_adaptation_params": 0,
+        "entry_gate_and_step_params": entry_params,
+        "total_params": total_params,
+        "total_params_m": round(total_params / 1e6, 2),
+        "within_tier2_band_300m_600m": False,
+        "within_tier1_pilot_band": 10.0 <= (total_params / 1e6) <= 150.0,
+        "percent_of_base_552b": round((total_params / (arch.total_params_b * 1e9)) * 100.0, 5),
+    }
 
 
 @dataclass(frozen=True)
@@ -489,34 +558,458 @@ class SyntheticRecurrentConsumer:
         return round(float(np.mean(diffs)), 6)
 
 
-def export_adapter_loop_json(cfg: Tier2AdapterConfig, arch: ModelArchitecture = DS41_ARCH) -> Dict[str, Any]:
-    """Emit upstream-compatible ``loop.json`` metadata extended with Tier 2 router/depth fields."""
-    param_info = estimate_tier2_adapter_params(cfg, arch)
-    return {
-        "schema_version": 2,
-        "base_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-        "core_layers": [arch.loop_core_start, arch.loop_core_end],
-        "coda_layers": [arch.coda_start, arch.coda_end],
-        "hc_streams": arch.hc_streams,
-        "hidden_size": arch.hidden_size,
-        "max_depth": cfg.max_depth,
-        "default_depth": 2,
-        "loopcd_omega": cfg.loopcd_omega,
-        "lora_rank": cfg.lora_rank,
-        "lora_alpha": cfg.lora_alpha,
-        "pass_conditioned_core_lora": True,
-        "pass_conditioned_moe_router": {
-            "enabled": True,
-            "layers": [arch.loop_core_start, arch.loop_core_end],
-            "num_routed_experts": arch.num_routed_experts,
-            "router_lora_rank": cfg.router_lora_rank,
-            "router_lora_alpha": cfg.router_lora_alpha,
-        },
-        "pass_step_embeddings": True,
-        "per_pass_workspace_gates": True,
-        "enforce_t1_stock_parity": cfg.enforce_t1_stock_parity,
-        "trainable_params_m": param_info["total_params_m"],
-    }
+def export_adapter_loop_json(
+    cfg: Any,
+    arch: ModelArchitecture = DS41_ARCH,
+    *,
+    adapter_id: str = "ds41-custom-loop",
+) -> Dict[str, Any]:
+    """Emit ``loop.json`` compatible with BOTH ``flare/packager/package_loop.py`` AND ``vllm_loop``."""
+    is_tier1 = isinstance(cfg, Tier1PilotAdapterConfig)
+    param_info = (
+        estimate_tier1_pilot_adapter_params(cfg, arch)
+        if is_tier1
+        else estimate_tier2_adapter_params(cfg, arch)
+    )
+    has_router = not is_tier1
+    has_steps = not is_tier1
+    base = build_canonical_loop_json(
+        adapter_id=adapter_id,
+        hidden_size=arch.hidden_size,
+        n_streams=arch.hc_streams,
+        core_start_layer=arch.loop_core_start,
+        core_end_layer=arch.loop_core_end,
+        coda_start_layer=arch.coda_start,
+        coda_end_layer=arch.coda_end,
+        core_lora_rank=cfg.lora_rank,
+        core_lora_alpha=cfg.lora_alpha,
+        coda_lora_rank=cfg.lora_rank,
+        coda_lora_alpha=cfg.lora_alpha,
+        core_target_modules=DEFAULT_CORE_TARGET_MODULES,
+        coda_target_modules=DEFAULT_CORE_TARGET_MODULES,
+        default_loop_depth=2,
+        max_loop_depth=cfg.max_depth,
+        loopcd_omega=cfg.loopcd_omega,
+        pass_conditioned_router=has_router,
+        pass_step_embeddings=has_steps,
+        router_lora_rank=getattr(cfg, "router_lora_rank", 0),
+        router_lora_alpha=getattr(cfg, "router_lora_alpha", 0.0),
+    )
+    base.update(
+        {
+            "schema_version": 2 if not is_tier1 else 1,
+            "base_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "hc_streams": arch.hc_streams,
+            "pass_conditioned_core_lora": not is_tier1,
+            "per_pass_workspace_gates": not is_tier1,
+            "enforce_t1_stock_parity": cfg.enforce_t1_stock_parity,
+            "trainable_params_m": param_info["total_params_m"],
+        }
+    )
+    return base
+
+
+def build_torch_loop_adapter_suite(
+    *,
+    layers: Any,
+    layer_device_map: Mapping[int, str],
+    hidden_size: int = DS41_ARCH.hidden_size,
+    n_streams: int = DS41_ARCH.hc_streams,
+    num_routed_experts: int = DS41_ARCH.num_routed_experts,
+    core_start: int = DS41_ARCH.loop_core_start,
+    core_end: int = DS41_ARCH.loop_core_end,
+    coda_start: int = DS41_ARCH.coda_start,
+    coda_end: int = DS41_ARCH.coda_end,
+    lora_rank: int = 16,
+    lora_alpha: float = 32.0,
+    max_depth: int = 2,
+    pass_conditioned_core: bool = False,
+    pass_conditioned_router: bool = False,
+    router_lora_rank: int = 0,
+    router_lora_alpha: float = 0.0,
+    pass_step_embeddings: bool = False,
+    dtype: Any = None,
+) -> Any:
+    """Build a real PyTorch ``TorchLoopedAdapterController`` attached via forward hooks to ``L24–L39``.
+
+    Supports BOTH:
+      - **Tier 1 pilot (R5-A layout):** Shared Core LoRA on ``L24–L35``, Coda LoRA on ``L36–L39``,
+        zero-initialized 4-stream RMSNorm ``EntryGate`` (``entry_gate.gamma_gate``, ``entry_gate.norm_weight``).
+      - **Tier 2 scaled layout:** Pass-conditioned Core LoRA (``p in {0..max_depth-1}``),
+        pass-conditioned MoE router bias+LoRA on ``L24–L35`` with load-balancing aux loss,
+        and per-pass step embeddings (``entry_gate.pass_step_embeddings``).
+
+    Exports directly into the canonical ``vllm_loop`` + ``flare/packager/package_loop.py`` layout!
+    """
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    param_dtype = dtype or torch.bfloat16
+    entry_device = layer_device_map.get(core_start, "cuda:0" if torch.cuda.is_available() else "cpu")
+
+    class TorchRMSNormEntryGate(nn.Module):
+        """Canonical zero-init 4-stream RMSNorm EntryGate matching ``flare/crates/helios-loop/src/math.rs``."""
+
+        def __init__(self, streams: int, d_model: int, depth_max: int, use_steps: bool, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.streams = streams
+            self.d_model = d_model
+            self.eps = eps
+            self.gamma_gate = nn.Parameter(torch.zeros(streams, d_model, device=entry_device, dtype=torch.float32))
+            self.norm_weight = nn.Parameter(torch.ones(streams, d_model, device=entry_device, dtype=torch.float32))
+            if use_steps and depth_max > 1:
+                self.pass_step_embeddings: Optional[nn.Parameter] = nn.Parameter(
+                    torch.zeros(depth_max - 1, streams, d_model, device=entry_device, dtype=torch.float32)
+                )
+            else:
+                self.pass_step_embeddings = None
+
+        def forward(self, anchor: torch.Tensor, h_prev: torch.Tensor, pass_idx: int) -> torch.Tensor:
+            dev = h_prev.device
+            dt = h_prev.dtype
+            h_f32 = h_prev.float()
+            rms = torch.rsqrt(h_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            normed = h_f32 * rms
+            g = self.gamma_gate.to(device=dev)
+            nw = self.norm_weight.to(device=dev)
+
+            if h_prev.ndim == 4:
+                g_v = g.unsqueeze(0).unsqueeze(0)
+                nw_v = nw.unsqueeze(0).unsqueeze(0)
+            else:
+                g_v = g.mean(dim=0, keepdim=True).unsqueeze(0)
+                nw_v = nw.mean(dim=0, keepdim=True).unsqueeze(0)
+
+            out = anchor.to(device=dev, dtype=torch.float32) + (normed * nw_v) * g_v
+            if self.pass_step_embeddings is not None and pass_idx >= 1:
+                slot = min(pass_idx - 1, int(self.pass_step_embeddings.shape[0]) - 1)
+                sv = self.pass_step_embeddings[slot].to(device=dev)
+                if h_prev.ndim == 4:
+                    out = out + sv.unsqueeze(0).unsqueeze(0)
+                else:
+                    out = out + sv.mean(dim=0, keepdim=True).unsqueeze(0)
+            return out.to(dtype=dt)
+
+    class TorchLinearLoRA(nn.Module):
+        """Standard PEFT-compatible LoRA delta ``scale * (x @ A^T) @ B^T`` (zero-init B)."""
+
+        def __init__(self, in_f: int, out_f: int, r: int, alpha: float, num_slots: int, dev: str) -> None:
+            super().__init__()
+            self.in_features = in_f
+            self.out_features = out_f
+            self.rank = r
+            self.scale = float(alpha) / float(r)
+            self.num_slots = num_slots
+            # Shape: [slots, r, in_f] and [slots, out_f, r] (matching PEFT [r, in] / [out, r])
+            a_init = torch.empty(num_slots, r, in_f, device=dev, dtype=param_dtype)
+            for s in range(num_slots):
+                nn.init.kaiming_uniform_(a_init[s], a=math.sqrt(5))
+            self.lora_A = nn.Parameter(a_init)
+            self.lora_B = nn.Parameter(torch.zeros(num_slots, out_f, r, device=dev, dtype=param_dtype))
+
+        def delta(self, x: torch.Tensor, slot: int) -> torch.Tensor:
+            s_idx = min(max(0, slot), self.num_slots - 1)
+            a_w = self.lora_A[s_idx].to(device=x.device, dtype=x.dtype)
+            b_w = self.lora_B[s_idx].to(device=x.device, dtype=x.dtype)
+            return F.linear(F.linear(x, a_w), b_w) * self.scale
+
+    class TorchRouterDelta(nn.Module):
+        """Pass-conditioned MoE router bias + low-rank delta for ``L24–L35``."""
+
+        def __init__(self, d_in: int, n_exp: int, r: int, alpha: float, depth_max: int, dev: str) -> None:
+            super().__init__()
+            self.scale = float(alpha) / float(max(1, r))
+            self.bias = nn.Parameter(torch.zeros(depth_max, n_exp, device=dev, dtype=torch.float32))
+            if r > 0:
+                a_init = torch.empty(depth_max, r, d_in, device=dev, dtype=param_dtype)
+                for p in range(depth_max):
+                    nn.init.kaiming_uniform_(a_init[p], a=math.sqrt(5))
+                self.lora_A: Optional[nn.Parameter] = nn.Parameter(a_init)
+                self.lora_B: Optional[nn.Parameter] = nn.Parameter(
+                    torch.zeros(depth_max, n_exp, r, device=dev, dtype=param_dtype)
+                )
+            else:
+                self.lora_A = None
+                self.lora_B = None
+
+        def delta(self, x: torch.Tensor, pass_idx: int) -> torch.Tensor:
+            p = min(max(0, pass_idx), int(self.bias.shape[0]) - 1)
+            out = self.bias[p].to(device=x.device, dtype=x.dtype)
+            if self.lora_A is not None and self.lora_B is not None:
+                a_w = self.lora_A[p].to(device=x.device, dtype=x.dtype)
+                b_w = self.lora_B[p].to(device=x.device, dtype=x.dtype)
+                out = out + F.linear(F.linear(x, a_w), b_w) * self.scale
+            return out
+
+    class TorchLoopedAdapterController(nn.Module):
+        """Manages active pass state, forward hooks, parameter loading, and Flare/vllm_loop export."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.hidden_size = hidden_size
+            self.n_streams = n_streams
+            self.core_start = core_start
+            self.core_end = core_end
+            self.coda_start = coda_start
+            self.coda_end = coda_end
+            self.lora_rank = lora_rank
+            self.lora_alpha = lora_alpha
+            self.max_depth = max_depth
+            self.pass_conditioned_core = pass_conditioned_core
+            self.pass_conditioned_router = pass_conditioned_router
+            self.router_lora_rank = router_lora_rank
+            self.router_lora_alpha = router_lora_alpha
+            self.pass_step_embeddings = pass_step_embeddings
+
+            self.active_core: bool = False
+            self.active_coda: bool = False
+            self.active_pass_idx: int = 0
+            self.router_aux_losses: List[torch.Tensor] = []
+            self._hooks: List[Any] = []
+
+            self.entry_gate = TorchRMSNormEntryGate(
+                streams=n_streams,
+                d_model=hidden_size,
+                depth_max=max_depth,
+                use_steps=pass_step_embeddings,
+            )
+            self.core_loras = nn.ModuleDict()
+            self.coda_loras = nn.ModuleDict()
+            self.router_adapters = nn.ModuleDict()
+            self.core_target_names: List[str] = []
+            self.coda_target_names: List[str] = []
+
+            core_slots = max_depth if pass_conditioned_core else 1
+            seen_core_mods = set()
+            for l_idx in range(core_start, min(core_end + 1, len(layers))):
+                if l_idx not in layer_device_map:
+                    continue
+                dev = layer_device_map[l_idx]
+                targets = discover_layer_lora_targets(layers[l_idx], DEFAULT_CORE_TARGET_MODULES)
+                for mod_path, sub, in_f, out_f in targets:
+                    key = f"L{l_idx}__{mod_path.replace('.', '__')}"
+                    lora_mod = TorchLinearLoRA(in_f, out_f, lora_rank, lora_alpha, core_slots, dev)
+                    self.core_loras[key] = lora_mod
+                    seen_core_mods.add(mod_path)
+                    self._register_lora_hook(sub, lora_mod, is_core=True)
+
+                if pass_conditioned_router:
+                    gate_sub = getattr(getattr(layers[l_idx], "mlp", None), "gate", None)
+                    if gate_sub is not None:
+                        n_exp = int(getattr(gate_sub, "n_routed_experts", getattr(gate_sub, "out_features", num_routed_experts)))
+                        r_mod = TorchRouterDelta(
+                            hidden_size, n_exp, router_lora_rank, router_lora_alpha, max_depth, dev
+                        )
+                        self.router_adapters[f"L{l_idx}"] = r_mod
+                        self._register_router_hook(gate_sub, r_mod)
+
+            seen_coda_mods = set()
+            for l_idx in range(coda_start, min(coda_end + 1, len(layers))):
+                if l_idx not in layer_device_map:
+                    continue
+                dev = layer_device_map[l_idx]
+                targets = discover_layer_lora_targets(layers[l_idx], DEFAULT_CORE_TARGET_MODULES)
+                for mod_path, sub, in_f, out_f in targets:
+                    key = f"L{l_idx}__{mod_path.replace('.', '__')}"
+                    lora_mod = TorchLinearLoRA(in_f, out_f, lora_rank, lora_alpha, 1, dev)
+                    self.coda_loras[key] = lora_mod
+                    seen_coda_mods.add(mod_path)
+                    self._register_lora_hook(sub, lora_mod, is_core=False)
+
+            self.core_target_names = sorted(seen_core_mods) or list(DEFAULT_CORE_TARGET_MODULES)
+            self.coda_target_names = sorted(seen_coda_mods) or list(DEFAULT_CORE_TARGET_MODULES)
+
+        def _register_lora_hook(self, sub: Any, lora_mod: TorchLinearLoRA, *, is_core: bool) -> None:
+            controller = self
+
+            def _hook(_mod: Any, inputs: Tuple[Any, ...], output: Any) -> Any:
+                if is_core and not controller.active_core:
+                    return output
+                if (not is_core) and not controller.active_coda:
+                    return output
+                x = inputs[0]
+                slot = controller.active_pass_idx if (is_core and controller.pass_conditioned_core) else 0
+                delta = lora_mod.delta(x, slot)
+                if isinstance(output, tuple):
+                    return (output[0] + delta, *output[1:])
+                return output + delta
+
+            self._hooks.append(sub.register_forward_hook(_hook))
+
+        def _register_router_hook(self, gate_sub: Any, r_mod: TorchRouterDelta) -> None:
+            controller = self
+
+            def _hook(_mod: Any, inputs: Tuple[Any, ...], output: Any) -> Any:
+                if not controller.active_core:
+                    return output
+                x = inputs[0]
+                delta = r_mod.delta(x, controller.active_pass_idx)
+                if isinstance(output, torch.Tensor) and output.shape[-1] == delta.shape[-1]:
+                    shifted = output + delta
+                    probs = torch.softmax(shifted.float(), dim=-1)
+                    mean_p = probs.reshape(-1, probs.shape[-1]).mean(dim=0)
+                    target_u = 1.0 / float(probs.shape[-1])
+                    aux = 0.5 * float(probs.shape[-1]) * ((mean_p - target_u) ** 2).sum()
+                    controller.router_aux_losses.append(aux)
+                    return shifted
+                return output
+
+            self._hooks.append(gate_sub.register_forward_hook(_hook))
+
+        def set_mode(self, *, core: bool, coda: bool, pass_idx: int = 0) -> None:
+            self.active_core = core
+            self.active_coda = coda
+            self.active_pass_idx = pass_idx
+
+        def pop_router_aux_loss(self, device: str) -> torch.Tensor:
+            if not self.router_aux_losses:
+                return torch.zeros((), device=device, dtype=torch.float32)
+            total = sum(loss.to(device=device) for loss in self.router_aux_losses) / float(len(self.router_aux_losses))
+            self.router_aux_losses.clear()
+            return total
+
+        def remove_hooks(self) -> None:
+            for hk in self._hooks:
+                hk.remove()
+            self._hooks.clear()
+
+        def load_from_adapter_dir(self, adapter_dir: Path) -> Dict[str, int]:
+            """Warm-start trainable parameters from an existing ``loop.json``/``entry.safetensors``/``core``/``coda`` dir."""
+            from safetensors.torch import load_file as st_load
+
+            adapter_dir = Path(adapter_dir)
+            loaded_counts = {"entry": 0, "core": 0, "coda": 0, "router": 0}
+            with torch.no_grad():
+                entry_file = adapter_dir / "entry.safetensors"
+                if entry_file.exists():
+                    et = st_load(str(entry_file), device="cpu")
+                    if "entry_gate.gamma_gate" in et and tuple(et["entry_gate.gamma_gate"].shape) == tuple(self.entry_gate.gamma_gate.shape):
+                        self.entry_gate.gamma_gate.copy_(et["entry_gate.gamma_gate"].to(device=self.entry_gate.gamma_gate.device, dtype=torch.float32))
+                        loaded_counts["entry"] += 1
+                    if "entry_gate.norm_weight" in et and tuple(et["entry_gate.norm_weight"].shape) == tuple(self.entry_gate.norm_weight.shape):
+                        self.entry_gate.norm_weight.copy_(et["entry_gate.norm_weight"].to(device=self.entry_gate.norm_weight.device, dtype=torch.float32))
+                        loaded_counts["entry"] += 1
+                    if (
+                        self.entry_gate.pass_step_embeddings is not None
+                        and "entry_gate.pass_step_embeddings" in et
+                        and tuple(et["entry_gate.pass_step_embeddings"].shape) == tuple(self.entry_gate.pass_step_embeddings.shape)
+                    ):
+                        self.entry_gate.pass_step_embeddings.copy_(
+                            et["entry_gate.pass_step_embeddings"].to(device=self.entry_gate.pass_step_embeddings.device, dtype=torch.float32)
+                        )
+                        loaded_counts["entry"] += 1
+
+                def _load_lora_group(sub_dir: Path, mod_dict: nn.ModuleDict, counter_key: str) -> None:
+                    if not sub_dir.exists():
+                        return
+                    tensors: Dict[str, torch.Tensor] = {}
+                    for sf in sorted(sub_dir.glob("*.safetensors")):
+                        tensors.update(st_load(str(sf), device="cpu"))
+                    for key, lora_mod in mod_dict.items():
+                        l_part, mod_part = key.split("__", 1)
+                        layer_idx = int(l_part[1:])
+                        mod_name = mod_part.replace("__", ".")
+                        prefix = f"model.layers.{layer_idx}.{mod_name}"
+                        a_t = tensors.get(f"{prefix}.lora_A.weight")
+                        b_t = tensors.get(f"{prefix}.lora_B.weight")
+                        if a_t is not None and b_t is not None and tuple(a_t.shape) == tuple(lora_mod.lora_A.shape[1:]) and tuple(b_t.shape) == tuple(lora_mod.lora_B.shape[1:]):
+                            for s in range(lora_mod.num_slots):
+                                lora_mod.lora_A[s].copy_(a_t.to(device=lora_mod.lora_A.device, dtype=lora_mod.lora_A.dtype))
+                                lora_mod.lora_B[s].copy_(b_t.to(device=lora_mod.lora_B.device, dtype=lora_mod.lora_B.dtype))
+                            loaded_counts[counter_key] += 1
+
+                _load_lora_group(adapter_dir / "core", self.core_loras, "core")
+                _load_lora_group(adapter_dir / "coda", self.coda_loras, "coda")
+            return loaded_counts
+
+        def export_checkpoint(
+            self,
+            output_dir: Path,
+            *,
+            adapter_id: str,
+            default_loop_depth: int = 2,
+            loopcd_omega: float = 0.0,
+            extra_metadata: Optional[Mapping[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            """Export current trainable weights to canonical ``vllm_loop`` + ``flare/packager`` layout."""
+            entry_t: Dict[str, Any] = {
+                "entry_gate.gamma_gate": self.entry_gate.gamma_gate.detach().cpu().to(torch.bfloat16),
+                "entry_gate.norm_weight": self.entry_gate.norm_weight.detach().cpu().to(torch.bfloat16),
+            }
+            if self.entry_gate.pass_step_embeddings is not None:
+                entry_t["entry_gate.pass_step_embeddings"] = (
+                    self.entry_gate.pass_step_embeddings.detach().cpu().to(torch.bfloat16)
+                )
+
+            core_t: Dict[str, Any] = {}
+            for key, lora_mod in self.core_loras.items():
+                l_part, mod_part = key.split("__", 1)
+                layer_idx = int(l_part[1:])
+                mod_name = mod_part.replace("__", ".")
+                prefix = f"model.layers.{layer_idx}.{mod_name}"
+                # Primary pass slot (pass 1 when pass-conditioned, slot 0 when shared) -> standard PEFT keys
+                primary_slot = 1 if (self.pass_conditioned_core and lora_mod.num_slots > 1) else 0
+                core_t[f"{prefix}.lora_A.weight"] = lora_mod.lora_A[primary_slot].detach().cpu().to(torch.bfloat16)
+                core_t[f"{prefix}.lora_B.weight"] = lora_mod.lora_B[primary_slot].detach().cpu().to(torch.bfloat16)
+                if self.pass_conditioned_core and lora_mod.num_slots > 1:
+                    for p in range(lora_mod.num_slots):
+                        core_t[f"{prefix}.pass_{p}.lora_A.weight"] = lora_mod.lora_A[p].detach().cpu().to(torch.bfloat16)
+                        core_t[f"{prefix}.pass_{p}.lora_B.weight"] = lora_mod.lora_B[p].detach().cpu().to(torch.bfloat16)
+
+            coda_t: Dict[str, Any] = {}
+            for key, lora_mod in self.coda_loras.items():
+                l_part, mod_part = key.split("__", 1)
+                layer_idx = int(l_part[1:])
+                mod_name = mod_part.replace("__", ".")
+                prefix = f"model.layers.{layer_idx}.{mod_name}"
+                coda_t[f"{prefix}.lora_A.weight"] = lora_mod.lora_A[0].detach().cpu().to(torch.bfloat16)
+                coda_t[f"{prefix}.lora_B.weight"] = lora_mod.lora_B[0].detach().cpu().to(torch.bfloat16)
+
+            router_t: Dict[str, Any] = {}
+            for key, r_mod in self.router_adapters.items():
+                layer_idx = int(key[1:])
+                for p in range(int(r_mod.bias.shape[0])):
+                    router_t[f"model.layers.{layer_idx}.mlp.gate.pass_{p}_bias"] = (
+                        r_mod.bias[p].detach().cpu().to(torch.bfloat16)
+                    )
+                    if r_mod.lora_A is not None and r_mod.lora_B is not None:
+                        router_t[f"model.layers.{layer_idx}.mlp.gate.pass_{p}.lora_A.weight"] = (
+                            r_mod.lora_A[p].detach().cpu().to(torch.bfloat16)
+                        )
+                        router_t[f"model.layers.{layer_idx}.mlp.gate.pass_{p}.lora_B.weight"] = (
+                            r_mod.lora_B[p].detach().cpu().to(torch.bfloat16)
+                        )
+
+            return export_loop_adapter_checkpoint(
+                output_dir=output_dir,
+                adapter_id=adapter_id,
+                entry_tensors=entry_t,
+                core_lora_tensors=core_t,
+                coda_lora_tensors=coda_t,
+                core_lora_rank=self.lora_rank,
+                core_lora_alpha=self.lora_alpha,
+                coda_lora_rank=self.lora_rank,
+                coda_lora_alpha=self.lora_alpha,
+                hidden_size=self.hidden_size,
+                n_streams=self.n_streams,
+                core_start_layer=self.core_start,
+                core_end_layer=self.core_end,
+                coda_start_layer=self.coda_start,
+                coda_end_layer=self.coda_end,
+                core_target_modules=self.core_target_names,
+                coda_target_modules=self.coda_target_names,
+                default_loop_depth=default_loop_depth,
+                max_loop_depth=self.max_depth,
+                loopcd_omega=loopcd_omega,
+                router_tensors=router_t or None,
+                router_lora_rank=self.router_lora_rank,
+                router_lora_alpha=self.router_lora_alpha,
+                pass_step_embeddings=self.pass_step_embeddings,
+                extra_metadata=extra_metadata,
+            )
+
+    return TorchLoopedAdapterController()
 
 
 def build_torch_tier2_adapter(cfg: Tier2AdapterConfig) -> Any:

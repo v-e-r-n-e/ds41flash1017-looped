@@ -46,6 +46,7 @@ ADAPTER_VARIANT_SUBPATHS: Dict[str, str] = {
 # (deepseek_v41 architecture landed in vLLM >= 0.31.0; vllm_loop requires >= 0.34.0)
 VLLM_MIN_VERSION: str = "0.34.0"
 VLLM_CUDA_BASE_IMAGE: str = "nvidia/cuda:12.9.0-devel-ubuntu22.04"
+TRAINING_CUDA_BASE_IMAGE: str = "nvidia/cuda:12.8.0-devel-ubuntu22.04"
 VLLM_LOOP_GIT_REPO: str = "https://github.com/jasontitus/mlx-stq-trainer.git"
 VLLM_LOOP_EVAL_GIT_REPO: str = "https://github.com/jasontitus/dsv41-loop-eval.git"
 VLLM_LOOP_PLUGIN_NAME: str = "dsv41_loop"

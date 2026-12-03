@@ -50,8 +50,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, and ``cost`` without colliding with third-party ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, and ``weights_io`` without colliding with third-party ``modal``."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -76,10 +76,11 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
         importlib.import_module(f"{pkg}._sdk"),
         importlib.import_module(f"{pkg}.config"),
         importlib.import_module(f"{pkg}.cost"),
+        importlib.import_module(f"{pkg}.weights_io"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _weights_io_mod = _import_local_modal_submodules()
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -97,6 +98,7 @@ HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
 L20_CACHE_MOUNT_PATH = _cfg_mod.L20_CACHE_MOUNT_PATH
 L20_CACHE_VOLUME_NAME = _cfg_mod.L20_CACHE_VOLUME_NAME
 STOCK_DSPARK_ACCEPTANCE_REFERENCE = _cfg_mod.STOCK_DSPARK_ACCEPTANCE_REFERENCE
+TRAINING_CUDA_BASE_IMAGE = _cfg_mod.TRAINING_CUDA_BASE_IMAGE
 WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
 WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
 assert_no_secrets = _cfg_mod.assert_no_secrets
@@ -109,19 +111,34 @@ estimate_job_cost = _cost_mod.estimate_job_cost
 estimate_vram_budget = _cost_mod.estimate_vram_budget
 format_preflight_banner = _cost_mod.format_preflight_banner
 
+apply_workspace_entry_gate_torch = _weights_io_mod.apply_workspace_entry_gate_torch
+load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
+materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
+
 app = modal_sdk.App("ds41-distill-mtp")
 
 _LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
 distill_image = (
-    modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
-    .pip_install(
-        "torch>=2.5.0",
-        "transformers>=4.47.0",
+    modal_sdk.Image.from_registry(TRAINING_CUDA_BASE_IMAGE, add_python="3.11")
+    .entrypoint([])
+    .uv_pip_install(
+        "torch>=2.6.0",
+        "transformers>=4.51.0",
         "safetensors>=0.4.5",
+        "datasets>=3.0.0",
+        "huggingface_hub[hf_xet]>=1.0.0",
+        "accelerate>=1.3.0",
+        "einops>=0.8.0",
         "numpy>=1.26.0",
     )
-    .env({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "PYTHONPATH": "/app"})
+    .env(
+        {
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTHONPATH": "/app",
+        }
+    )
     .add_local_dir(str(_MODAL_SRC_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
 )
 
@@ -693,30 +710,11 @@ def _apply_workspace_entry_gate(
     anchor: Any,
     state: Any,
     entry_tensors: Mapping[str, Any],
+    *,
+    pass_idx: int = 1,
 ) -> Any:
-    """Apply R5-A zero-init workspace EntryGate ``g(anchor, state)`` between recurrent passes."""
-    import torch
-
-    if not entry_tensors:
-        return state
-    down_w = next((v for k, v in entry_tensors.items() if "down" in k or "w1" in k or "proj_in" in k), None)
-    up_w = next((v for k, v in entry_tensors.items() if "up" in k or "w2" in k or "proj_out" in k), None)
-    alpha = next((v for k, v in entry_tensors.items() if "alpha" in k or "gate" in k), None)
-    if down_w is None or up_w is None:
-        return state
-
-    diff = (anchor - state).reshape(state.shape[0], state.shape[1], -1)
-    dev, dt = diff.device, diff.dtype
-    dw = down_w.to(device=dev, dtype=dt)
-    uw = up_w.to(device=dev, dtype=dt)
-    if dw.shape[1] == diff.shape[-1]:
-        mid = torch.nn.functional.silu(torch.nn.functional.linear(diff, dw))
-        gated = torch.nn.functional.linear(mid, uw)
-    else:
-        mid = torch.nn.functional.silu(diff @ dw)
-        gated = mid @ uw
-    scale = torch.tanh(alpha.to(device=dev, dtype=dt)).reshape(-1)[0] if alpha is not None else 1.0
-    return state + scale * gated.view_as(state)
+    """Apply canonical R5-A/Flare RMSNorm EntryGate (or down/up bottleneck fallback) between passes."""
+    return apply_workspace_entry_gate_torch(anchor, state, entry_tensors, pass_idx=pass_idx)
 
 
 @app.function(
@@ -738,8 +736,9 @@ def extract_mtp_teacher_logits_remote(
     top_k_logits: int = 128,
     loopcd_omega: float = 0.0,
     max_shards: Optional[int] = None,
+    adapter_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Phase A (4× H200): Run looped R5-A@300 L21–L39 over cached L20 shards and save Top-K teacher logits.
+    """Phase A (4× H200): Run looped L21–L39 over cached L20 shards and save Top-K teacher logits.
 
     Writes sharded ``teacher_shard_XXXXX.safetensors`` (containing ``l39_hidden``,
     ``topk_logits``, ``topk_indices``, ``target_ids``, ``sample_offsets``) plus a
@@ -747,14 +746,13 @@ def extract_mtp_teacher_logits_remote(
     committing ``l20_cache_volume`` after every shard so preemption loses at most 1 shard.
     """
     import torch
-    from safetensors import safe_open
     from safetensors.torch import load_file as load_safetensors
     from safetensors.torch import save_file as save_safetensors
     from transformers import AutoConfig, AutoModelForCausalLM
 
     paths = resolve_mtp_paths(adapter_variant)
     base_dir = paths["base_dir"]
-    adapter_dir = paths["adapter_dir"]
+    adapter_dir = Path(adapter_path) if adapter_path else paths["adapter_dir"]
     l20_cache_dir = paths["l20_cache_dir"]
     teacher_dir = paths["teacher_dir"]
     teacher_dir.mkdir(parents=True, exist_ok=True)
@@ -813,18 +811,7 @@ def extract_mtp_teacher_logits_remote(
     compute_dtype = torch.bfloat16
 
     model_cfg = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    index_path = base_dir / "model.safetensors.index.json"
-    if index_path.exists():
-        weight_map = {
-            k: base_dir / v
-            for k, v in json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {}).items()
-        }
-    else:
-        weight_map = {}
-        for sf in sorted(base_dir.glob("*.safetensors")):
-            with safe_open(str(sf), framework="pt", device="cpu") as f:
-                for k in f.keys():
-                    weight_map[k] = sf
+    weight_map = load_safetensors_weight_map(base_dir)
 
     with torch.device("meta"):
         skeleton = AutoModelForCausalLM.from_config(model_cfg, trust_remote_code=True)
@@ -839,21 +826,15 @@ def extract_mtp_teacher_logits_remote(
     consumer_indices = list(range(consumer_start, consumer_end + 1))
 
     def _load_prefix(module: Any, prefix: str, target_dev: str) -> None:
-        by_file: Dict[Path, List[Tuple[str, str]]] = {}
-        for full_k, fpath in weight_map.items():
-            if full_k.startswith(prefix):
-                by_file.setdefault(fpath, []).append((full_k, full_k[len(prefix) :]))
-        sd: Dict[str, Any] = {}
-        for fpath, pairs in by_file.items():
-            with safe_open(str(fpath), framework="pt", device="cpu") as sf:
-                for full_k, rel_k in pairs:
-                    t = sf.get_tensor(full_k)
-                    if t.is_floating_point() and t.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
-                        t = t.to(dtype=compute_dtype)
-                    sd[rel_k] = t.to(device=target_dev, non_blocking=True)
-        module.load_state_dict(sd, strict=False, assign=True)
-        module.to(device=target_dev)
-        module.eval()
+        materialize_module_from_safetensors(
+            module,
+            prefix,
+            weight_map,
+            device=target_dev,
+            dtype=compute_dtype,
+            keep_quantized_frozen=True,
+            engram_cpu_offload=False,
+        )
 
     layer_device: Dict[int, str] = {}
     for pos, layer_idx in enumerate(consumer_indices):
@@ -997,9 +978,9 @@ def extract_mtp_teacher_logits_remote(
                                             dtype=compute_dtype,
                                         )
                                     )
-                            for _p in range(1, loop_depth):
+                            for p_idx in range(1, loop_depth):
                                 h_prev = h.clone()
-                                h = _apply_workspace_entry_gate(anchor.to(h.device), h, entry_tensors)
+                                h = _apply_workspace_entry_gate(anchor.to(h.device), h, entry_tensors, pass_idx=p_idx)
                                 h = _run_layer_range(
                                     h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end)
                                 )
@@ -1382,9 +1363,14 @@ def distill_mtp_remote(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Tier 1 DSpark K=7 MTP head distillation against looped R5-A@300 L39 logits."
+        description="Tier 1 DSpark K=7 MTP head distillation against looped L39 logits."
     )
     parser.add_argument("--adapter-variant", default=DEFAULT_ADAPTER_VARIANT)
+    parser.add_argument(
+        "--adapter-path",
+        default=None,
+        help="Optional explicit adapter dir inside container (e.g. /vol/checkpoints/sft_tier1_pilot/adapter).",
+    )
     parser.add_argument("--loop-depth", type=int, default=2, choices=(1, 2, 3))
     parser.add_argument("--top-k", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=1.5)
@@ -1431,6 +1417,8 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
     enforce_vram_budget(phase_b_vram)
 
     mtp_paths = {k: str(v) for k, v in resolve_mtp_paths(cfg.adapter_variant).items()}
+    if args.adapter_path:
+        mtp_paths["adapter_dir"] = args.adapter_path
     payload: Dict[str, Any] = {
         "app": app.name,
         "base_repo": BASE_MODEL_REPO,
@@ -1497,6 +1485,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
             loop_depth=cfg.loop_depth,
             top_k_logits=cfg.top_k_logits,
             loopcd_omega=cfg.loopcd_omega,
+            adapter_path=args.adapter_path,
         )
         phase_b_res = distill_mtp_remote.remote(
             adapter_variant=cfg.adapter_variant,
@@ -1516,6 +1505,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
 @app.local_entrypoint()
 def modal_entrypoint(
     adapter_variant: str = DEFAULT_ADAPTER_VARIANT,
+    adapter_path: str = "",
     loop_depth: int = 2,
     top_k: int = 128,
     temperature: float = 1.5,
@@ -1556,6 +1546,8 @@ def modal_entrypoint(
         "--prior-tier-spend-usd",
         str(prior_tier_spend_usd),
     ]
+    if adapter_path:
+        argv.extend(["--adapter-path", adapter_path])
     if max_budget_usd > 0.0:
         argv.extend(["--max-budget-usd", str(max_budget_usd)])
     if dry_run:

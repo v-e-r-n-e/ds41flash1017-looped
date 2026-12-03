@@ -306,6 +306,32 @@ def estimate_vram_budget(
         act_kv_gb = 12.0 + micro_batch_size * (seq_len / 4096.0) * 3.0 * max_loop_depth
         workspace_gb = 6.0
         notes = "Phase A: Reads precomputed L0-L20 states and extracts looped R5-A@300 L39 top-K teacher logits."
+    elif workload == "sft_tier1":
+        # Tier 1 custom looped SFT pilot over L21-L39 (1x, 2x, or 4x H200/B200).
+        # Real DeepSeek-V4.1-Flash-1017 consumer layers (L21-L39) store MoE routed experts in
+        # MXFP4 (0.5 B/param) and dense/attention in FP8 (1.0 B/param), with zero Engram tables
+        # (Engram resides in L1 & L14 only), totaling ~145 GB compressed across 19 consumer layers.
+        # On 1x H200, consumer blocks stream from host RAM (<=8 layers resident = ~61 GB).
+        if num_gpus == 1:
+            resident_layers = min(max(4, layers_per_stream_chunk * 2), arch.num_consumer_layers)
+            weights_gb = (resident_layers * 7.6) * scale
+            mode_desc = f"CPU-offloaded/streamed ({resident_layers}/{arch.num_consumer_layers} consumer layers resident)"
+        else:
+            consumer_compressed_gb = 145.0 * scale
+            weights_gb = consumer_compressed_gb / num_gpus
+            mode_desc = f"quantized-resident MXFP4+FP8 L21-L39 (~145 GB across {num_gpus} GPUs)"
+        params_m = adapter_params_m if adapter_params_m > 0 else 36.0
+        adapter_opt_gb = ((params_m * 1e6 * 18.0) / (1024**3)) / num_gpus + (
+            (params_m * 1e6 * 2.0) / (1024**3)
+        )
+        ckpt_factor = 1.0 if gradient_checkpointing else 2.4
+        act_kv_gb = (8.0 + micro_batch_size * (seq_len / 4096.0) * 4.5 * max_loop_depth) * ckpt_factor
+        workspace_gb = 6.0
+        notes = (
+            f"Tier 1 custom looped SFT pilot: {mode_desc}, "
+            f"{params_m:.1f}M trainable adapter params, T_max={max_loop_depth}, "
+            f"grad_ckpt={gradient_checkpointing}."
+        )
     elif workload == "sft_tier2":
         # Consumer layers L21-L39 sharded via FSDP across 4x-8x H200
         weights_gb = (arch.fp8_consumer_weights_gb * scale) / num_gpus
