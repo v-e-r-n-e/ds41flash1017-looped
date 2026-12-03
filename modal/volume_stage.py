@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _THIS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = str(_THIS_DIR.parent)
+_MODAL_SRC_DIR = _THIS_DIR if (_THIS_DIR / "_sdk.py").exists() else Path("/app/ds41_modal")
+_REPO_ROOT = str(_MODAL_SRC_DIR.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
@@ -50,15 +51,15 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
         is_local = (
             existing is not None
             and mfile is not None
-            and os.path.realpath(str(Path(mfile).resolve().parent)) == os.path.realpath(str(_THIS_DIR))
+            and os.path.realpath(str(Path(mfile).resolve().parent)) == os.path.realpath(str(_MODAL_SRC_DIR))
         )
         if is_local:
             pkg = "modal"
         else:
             if "ds41_modal" not in sys.modules:
                 mod = types.ModuleType("ds41_modal")
-                mod.__path__ = [str(_THIS_DIR)]
-                mod.__file__ = str(_THIS_DIR / "__init__.py")
+                mod.__path__ = [str(_MODAL_SRC_DIR)]
+                mod.__file__ = str(_MODAL_SRC_DIR / "__init__.py")
                 mod.__package__ = "ds41_modal"
                 sys.modules["ds41_modal"] = mod
             pkg = "ds41_modal"
@@ -102,7 +103,7 @@ staging_image = (
     modal_sdk.Image.debian_slim(python_version="3.11")
     .pip_install("huggingface_hub[hf_xet]>=1.0.0", "safetensors>=0.4.5")
     .env({"HF_XET_HIGH_PERFORMANCE": "1", "PYTHONPATH": "/app"})
-    .add_local_dir(str(_THIS_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
+    .add_local_dir(str(_MODAL_SRC_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
 )
 
 weights_volume = modal_sdk.Volume.from_name(WEIGHTS_VOLUME_NAME, create_if_missing=True)
