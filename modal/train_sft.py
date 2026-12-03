@@ -49,8 +49,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, ``cost``, ``models``, ``weights_io`` without colliding with ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, ``models``, ``weights_io``, ``dsv41_model``."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -77,10 +77,11 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
         importlib.import_module(f"{pkg}.cost"),
         importlib.import_module(f"{pkg}.models"),
         importlib.import_module(f"{pkg}.weights_io"),
+        importlib.import_module(f"{pkg}.dsv41_model"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod, _models_mod, _weights_io_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _models_mod, _weights_io_mod, _dsv41_mod = _import_local_modal_submodules()
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -116,8 +117,15 @@ estimate_tier1_pilot_adapter_params = _models_mod.estimate_tier1_pilot_adapter_p
 estimate_tier2_adapter_params = _models_mod.estimate_tier2_adapter_params
 export_adapter_loop_json = _models_mod.export_adapter_loop_json
 
+RawSafetensorsIndex = _weights_io_mod.RawSafetensorsIndex
 load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
 materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
+
+build_dsv41_head_norm_torch = _dsv41_mod.build_dsv41_head_norm_torch
+dsv41_empty_kv_state_torch = _dsv41_mod.dsv41_empty_kv_state_torch
+dsv41_final_collapse_torch = _dsv41_mod.dsv41_final_collapse_torch
+load_dsv41_config = _dsv41_mod.load_dsv41_config
+load_dsv41_layer_torch = _dsv41_mod.load_dsv41_layer_torch
 
 app = modal_sdk.App("ds41-train-sft")
 
@@ -128,7 +136,7 @@ sft_image = (
     .entrypoint([])
     .uv_pip_install(
         "torch>=2.6.0",
-        "transformers>=4.51.0",
+        "tokenizers>=0.20.0",
         "safetensors>=0.4.5",
         "datasets>=3.0.0",
         "peft>=0.14.0",
@@ -502,7 +510,6 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
     import torch.nn.functional as F
     from safetensors.torch import load_file as st_load
     from torch.utils.checkpoint import checkpoint as grad_ckpt
-    from transformers import AutoConfig, AutoModelForCausalLM
 
     run_name = str(config_dict.get("run_name") or (f"sft_tier{tier}"))
     max_steps = int(config_dict.get("max_steps", 400 if tier == 1 else 3500))
@@ -542,61 +549,42 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
     devices = [f"cuda:{i}" for i in range(num_devices)] if torch.cuda.is_available() else ["cpu"]
     compute_dtype = torch.bfloat16
 
-    model_cfg = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    hidden_size = int(getattr(model_cfg, "hidden_size", DS41_ARCH.hidden_size))
-    weight_map = load_safetensors_weight_map(base_dir)
+    # Direct JSON config + native DeepSeek-V4.1 consumer layer loader (NEVER calls AutoConfig!)
+    model_cfg = load_dsv41_config(base_dir)
+    hidden_size = int(model_cfg.hidden_size)
+    raw_index = RawSafetensorsIndex(base_dir, max_cached_shards=2)
 
-    with torch.device("meta"):
-        skeleton = AutoModelForCausalLM.from_config(model_cfg, trust_remote_code=True)
-    backbone = getattr(skeleton, "model", skeleton)
-    layers = backbone.layers
-    final_norm = getattr(backbone, "norm", None)
-    lm_head = getattr(skeleton, "lm_head", None)
-    rotary_emb = getattr(backbone, "rotary_emb", None)
-
-    consumer_start = min(DS41_ARCH.consumer_start, len(layers) - 1)
-    consumer_end = min(DS41_ARCH.consumer_end, len(layers) - 1)
+    consumer_start = min(DS41_ARCH.consumer_start, model_cfg.num_hidden_layers - 1)
+    consumer_end = min(DS41_ARCH.consumer_end, model_cfg.num_hidden_layers - 1)
     consumer_indices = list(range(consumer_start, consumer_end + 1))
 
-    # Distribute frozen compressed (FP8/MXFP4) consumer layers L21..L39 across available GPUs
+    # Distribute frozen compressed (MXFP4 experts + BF16 trunk) consumer layers L21..L39 across GPUs
+    layers: Dict[int, Any] = {}
     layer_device: Dict[int, str] = {}
-    quant_stats = {"fp8_modules": 0, "mxfp4_modules": 0}
-    for pos, l_idx in enumerate(consumer_indices):
-        dev = devices[(pos * len(devices)) // max(1, len(consumer_indices))]
-        layer_device[l_idx] = dev
-        st = materialize_module_from_safetensors(
-            layers[l_idx],
-            f"model.layers.{l_idx}.",
-            weight_map,
-            device=dev,
-            dtype=compute_dtype,
-            keep_quantized_frozen=True,
-            engram_cpu_offload=False,
-        )
-        quant_stats["fp8_modules"] += st["fp8_modules"]
-        quant_stats["mxfp4_modules"] += st["mxfp4_modules"]
-        for p in layers[l_idx].parameters():
-            p.requires_grad_(False)
+    quant_stats = {"fp8_modules": 0, "mxfp4_experts": 0}
+    try:
+        for pos, l_idx in enumerate(consumer_indices):
+            dev = devices[(pos * len(devices)) // max(1, len(consumer_indices))]
+            layer_device[l_idx] = dev
+            layer_mod, st = load_dsv41_layer_torch(
+                raw_index,
+                l_idx,
+                model_cfg,
+                device=dev,
+                dtype=compute_dtype,
+            )
+            layers[l_idx] = layer_mod
+            quant_stats["fp8_modules"] += st["fp8_modules"]
+            quant_stats["mxfp4_experts"] += st["mxfp4_experts"]
+            for p in layer_mod.parameters():
+                p.requires_grad_(False)
 
-    head_device = devices[-1]
-    if final_norm is not None:
-        materialize_module_from_safetensors(
-            final_norm, "model.norm.", weight_map, device=head_device, dtype=compute_dtype, keep_quantized_frozen=False, engram_cpu_offload=False
+        head_device = devices[-1]
+        final_norm_w, lm_head = build_dsv41_head_norm_torch(
+            raw_index, device=head_device, dtype=compute_dtype
         )
-        for p in final_norm.parameters():
-            p.requires_grad_(False)
-    if lm_head is not None:
-        materialize_module_from_safetensors(
-            lm_head, "lm_head.", weight_map, device=head_device, dtype=compute_dtype, keep_quantized_frozen=True, engram_cpu_offload=False
-        )
-        for p in lm_head.parameters():
-            p.requires_grad_(False)
-    if rotary_emb is not None:
-        materialize_module_from_safetensors(
-            rotary_emb, "model.rotary_emb.", weight_map, device=devices[0], dtype=compute_dtype, keep_quantized_frozen=False, engram_cpu_offload=False
-        )
-        for p in rotary_emb.parameters():
-            p.requires_grad_(False)
+    finally:
+        raw_index.close()
 
     is_tier2 = tier >= 2
     max_depth = 3 if (is_tier2 or depth_probs[2] > 0.0) else 2
@@ -604,8 +592,8 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
         layers=layers,
         layer_device_map=layer_device,
         hidden_size=hidden_size,
-        n_streams=DS41_ARCH.hc_streams,
-        num_routed_experts=DS41_ARCH.num_routed_experts,
+        n_streams=model_cfg.hc_mult,
+        num_routed_experts=model_cfg.n_routed_experts,
         core_start=DS41_ARCH.loop_core_start,
         core_end=min(DS41_ARCH.loop_core_end, consumer_end),
         coda_start=DS41_ARCH.coda_start,
@@ -646,57 +634,54 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
             raise FileNotFoundError(f"--init-adapter-path not found: {init_dir}")
         controller.load_from_adapter_dir(init_dir)
 
-    # Pre-inspect layer forward signatures once
-    layer_accepts_pos_emb: Dict[int, bool] = {}
-    for l_idx in consumer_indices:
-        params = inspect.signature(layers[l_idx].forward).parameters
-        layer_accepts_pos_emb[l_idx] = (
-            "position_embeddings" in params
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
-
-    def _run_layer_block(h_in: torch.Tensor, start_l: int, end_l: int) -> torch.Tensor:
-        h = h_in
-        bsz, seq_l = h.shape[0], h.shape[1]
+    def _run_layer_block(
+        h_in: torch.Tensor,
+        pre_in: torch.Tensor,
+        skv_in: torch.Tensor,
+        ik_in: torch.Tensor,
+        sel_in: torch.Tensor,
+        cand_in: torch.Tensor,
+        start_l: int,
+        end_l: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h, pre, skv, ik, sel, cand = h_in, pre_in, skv_in, ik_in, sel_in, cand_in
         for l_idx in range(start_l, end_l + 1):
-            if l_idx not in layer_device:
+            if l_idx not in layers:
                 continue
             dev = layer_device[l_idx]
             h = h.to(device=dev, dtype=compute_dtype)
-            pos_ids = torch.arange(seq_l, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
-            causal = torch.triu(
-                torch.full((seq_l, seq_l), float("-inf"), device=dev, dtype=compute_dtype),
-                diagonal=1,
-            ).unsqueeze(0).unsqueeze(0)
-            pos_emb = None
-            if rotary_emb is not None and layer_accepts_pos_emb[l_idx]:
-                rot_dev = next(rotary_emb.parameters(), torch.empty(0, device=dev)).device
-                pe = rotary_emb(h.detach().to(rot_dev), pos_ids.to(rot_dev))
-                pos_emb = tuple(t.to(dev) for t in pe) if isinstance(pe, tuple) else pe.to(dev)
+            pre = pre.to(device=dev, dtype=torch.float32)
+            skv = skv.to(device=dev, dtype=compute_dtype)
+            ik = ik.to(device=dev, dtype=compute_dtype)
+            sel = sel.to(device=dev, dtype=torch.int32)
+            cand = cand.to(device=dev, dtype=torch.uint8)
+            layer_mod = layers[l_idx]
 
-            def _call_layer(x_arg: torch.Tensor, _l: int = l_idx, _m: torch.Tensor = causal, _p: torch.Tensor = pos_ids, _pe: Any = pos_emb) -> torch.Tensor:
-                kw: Dict[str, Any] = {"attention_mask": _m, "position_ids": _p, "use_cache": False}
-                if _pe is not None:
-                    kw["position_embeddings"] = _pe
-                try:
-                    out = layers[_l](x_arg, **kw)
-                except TypeError:
-                    kw.pop("position_embeddings", None)
-                    out = layers[_l](x_arg, **kw)
-                return out[0] if isinstance(out, tuple) else out
+            def _call_layer(
+                x_h: torch.Tensor,
+                x_pre: torch.Tensor,
+                x_skv: torch.Tensor,
+                x_ik: torch.Tensor,
+                x_sel: torch.Tensor,
+                x_cand: torch.Tensor,
+                _mod: Any = layer_mod,
+            ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                return _mod(x_h, x_pre, x_skv, x_ik, x_sel, x_cand, select_index=True)
 
             if use_grad_ckpt and h.requires_grad:
-                h = grad_ckpt(_call_layer, h, use_reentrant=False)
+                h, pre, skv, ik, sel, cand = grad_ckpt(
+                    _call_layer, h, pre, skv, ik, sel, cand, use_reentrant=False
+                )
             else:
-                h = _call_layer(h)
-        return h
+                h, pre, skv, ik, sel, cand = _call_layer(h, pre, skv, ik, sel, cand)
+        return h, pre, skv, ik, sel, cand
 
     # Streaming L20 shard sequence iterator
     shard_idx_cur = 0
     cached_shard: Optional[Dict[str, torch.Tensor]] = None
     seq_cursor = 0
 
-    def _next_sequence() -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    def _next_sequence() -> Dict[str, Any]:
         nonlocal shard_idx_cur, cached_shard, seq_cursor
         while True:
             if cached_shard is None:
@@ -720,10 +705,31 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
             if s1 - s0 < 4:
                 continue
             s1 = min(s1, s0 + seq_len_cap)
+            seq_len = s1 - s0
             l20 = cached_shard["l20_states"][s0:s1]
             ids = cached_shard["input_ids"][s0:s1].to(dtype=torch.long)
             lmask = cached_shard["loss_mask"][s0:s1] if "loss_mask" in cached_shard else None
-            return l20, ids, lmask
+            if "l20_pre" in cached_shard:
+                pre_t = cached_shard["l20_pre"][s0:s1].to(dtype=torch.float32)
+            else:
+                pre_t = torch.zeros((seq_len, model_cfg.hc_mult), dtype=torch.float32)
+                pre_t[:, 0] = 1.0
+            skv_t = cached_shard["l20_shared_kv"][s0:s1] if "l20_shared_kv" in cached_shard else None
+            ik_t = cached_shard["l20_index_keys"][s0:s1] if "l20_index_keys" in cached_shard else None
+            sel_t = cached_shard["l20_selected"][s0:s1] if "l20_selected" in cached_shard else None
+            if sel_t is not None:
+                sel_t = torch.where(sel_t < seq_len, sel_t, torch.full_like(sel_t, -1))
+            cand_t = cached_shard["l20_candidates"][s0:s1] if "l20_candidates" in cached_shard else None
+            return {
+                "l20": l20,
+                "pre": pre_t,
+                "ids": ids,
+                "lmask": lmask,
+                "shared_kv": skv_t,
+                "index_keys": ik_t,
+                "selected": sel_t,
+                "candidates": cand_t,
+            }
 
     warmup_steps = min(50, max(1, max_steps // 10))
     loss_history: List[float] = []
@@ -745,49 +751,121 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
             for _micro in range(grad_accum):
                 depth = sample_randomized_depth(py_rng, depth_probs=depth_probs)
                 depth_counts[depth] = depth_counts.get(depth, 0) + 1
-                seq_l20, seq_ids, seq_lmask = _next_sequence()
+                sample = _next_sequence()
 
                 # T=1 is bit-exact stock fallback -> skip gradient accumulation on loop adapters
                 if depth == 1:
                     continue
 
-                h_in = (
-                    seq_l20.mean(dim=1).unsqueeze(0)
-                    if seq_l20.ndim == 3
-                    else seq_l20.unsqueeze(0)
-                ).to(device=layer_device[consumer_start], dtype=compute_dtype)
+                seq_l20 = sample["l20"]
+                seq_ids = sample["ids"]
+                seq_lmask = sample["lmask"]
+                seq_len = int(seq_ids.shape[0])
+                dev0 = layer_device[consumer_start]
+
+                if seq_l20.ndim == 3:
+                    h_in = seq_l20.unsqueeze(0).to(device=dev0, dtype=compute_dtype)  # [1, S, 4, D]
+                else:
+                    h_in = (
+                        seq_l20.unsqueeze(0)
+                        .unsqueeze(2)
+                        .expand(1, seq_len, model_cfg.hc_mult, -1)
+                        .contiguous()
+                        .to(device=dev0, dtype=compute_dtype)
+                    )
+                pre_in = sample["pre"].unsqueeze(0).to(device=dev0, dtype=torch.float32)  # [1, S, 4]
+                empty_skv, empty_ik, empty_sel, empty_cand = dsv41_empty_kv_state_torch(
+                    1, seq_len, model_cfg, device=dev0, dtype=compute_dtype
+                )
+                skv_in = (
+                    sample["shared_kv"].unsqueeze(0).to(device=dev0, dtype=compute_dtype)
+                    if sample["shared_kv"] is not None
+                    else empty_skv
+                )
+                ik_in = (
+                    sample["index_keys"].unsqueeze(0).to(device=dev0, dtype=compute_dtype)
+                    if sample["index_keys"] is not None
+                    else empty_ik
+                )
+                sel_in = (
+                    sample["selected"].unsqueeze(0).to(device=dev0, dtype=torch.int32)
+                    if sample["selected"] is not None
+                    else empty_sel
+                )
+                cand_in = (
+                    sample["candidates"].unsqueeze(0).to(device=dev0, dtype=torch.uint8)
+                    if sample["candidates"] is not None
+                    else empty_cand
+                )
 
                 # Frozen L21..L23 prelude (no trainable params)
                 controller.set_mode(core=False, coda=False, pass_idx=0)
                 with torch.no_grad():
-                    h_prelude = _run_layer_block(
-                        h_in, consumer_start, min(DS41_ARCH.loop_core_start - 1, consumer_end)
+                    anchor_h, anchor_pre, skv_a, ik_a, sel_a, cand_a = _run_layer_block(
+                        h_in,
+                        pre_in,
+                        skv_in,
+                        ik_in,
+                        sel_in,
+                        cand_in,
+                        consumer_start,
+                        min(DS41_ARCH.loop_core_start - 1, consumer_end),
                     )
-                anchor = h_prelude.detach()
-                h = anchor.clone().requires_grad_(True)
+                anchor_h = anchor_h.detach()
+                anchor_pre = anchor_pre.detach()
+                h = anchor_h.clone().requires_grad_(True)
 
-                # Pass 0 through L24..L35
+                # Pass 0 through L24..L35 (enters with anchor_pre)
                 controller.set_mode(core=is_tier2, coda=False, pass_idx=0)
-                h = _run_layer_block(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end))
+                h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
+                    h,
+                    anchor_pre,
+                    skv_a,
+                    ik_a,
+                    sel_a,
+                    cand_a,
+                    DS41_ARCH.loop_core_start,
+                    min(DS41_ARCH.loop_core_end, consumer_end),
+                )
                 h_prev = h
 
                 # Passes 1..T-1 through EntryGate + Core LoRA (+ MoE router in Tier 2)
                 for p in range(1, depth):
                     h_prev = h
-                    h = controller.entry_gate(anchor.to(h.device), h, pass_idx=p)
+                    h = controller.entry_gate(anchor_h.to(h.device), h, pass_idx=p)
                     controller.set_mode(core=True, coda=False, pass_idx=p)
-                    h = _run_layer_block(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end))
+                    h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
+                        h,
+                        anchor_pre,
+                        skv_a,
+                        ik_a,
+                        sel_a,
+                        cand_a,
+                        DS41_ARCH.loop_core_start,
+                        min(DS41_ARCH.loop_core_end, consumer_end),
+                    )
 
                 if loopcd_omega != 0.0:
                     h = h + loopcd_omega * (h - h_prev.to(h.device))
 
-                # L36..L39 Coda readout + final_norm + lm_head
+                # L36..L39 Coda readout + 4-stream final collapse + RMSNorm + lm_head
                 controller.set_mode(core=False, coda=True, pass_idx=0)
-                h = _run_layer_block(h, DS41_ARCH.coda_start, consumer_end)
-                h = h.to(device=head_device, dtype=compute_dtype)
-                if final_norm is not None:
-                    h = final_norm(h)
-                logits = lm_head(h) if lm_head is not None else h  # [1, S, V]
+                h, pre_curr, _, _, _, _ = _run_layer_block(
+                    h,
+                    pre_curr,
+                    skv_p,
+                    ik_p,
+                    sel_p,
+                    cand_p,
+                    DS41_ARCH.coda_start,
+                    consumer_end,
+                )
+                h_head = h.to(device=head_device, dtype=compute_dtype)
+                pre_head = pre_curr.to(device=head_device, dtype=torch.float32)
+                h_collapsed = dsv41_final_collapse_torch(
+                    h_head, pre_head, final_norm_w, eps=model_cfg.rms_norm_eps
+                )
+                logits = lm_head(h_collapsed)  # [1, S, V]
 
                 shift_logits = logits[0, :-1].float()
                 shift_labels = seq_ids[1:].to(device=head_device, dtype=torch.long)

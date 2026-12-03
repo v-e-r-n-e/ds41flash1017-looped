@@ -53,8 +53,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, ``cost``, ``models``, ``weights_io`` without colliding with ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, ``models``, ``weights_io``, ``dsv41_model``."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -81,10 +81,11 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
         importlib.import_module(f"{pkg}.cost"),
         importlib.import_module(f"{pkg}.models"),
         importlib.import_module(f"{pkg}.weights_io"),
+        importlib.import_module(f"{pkg}.dsv41_model"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod, _models_mod, _weights_io_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _models_mod, _weights_io_mod, _dsv41_mod = _import_local_modal_submodules()
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -116,8 +117,19 @@ Tier2AdapterConfig = _models_mod.Tier2AdapterConfig
 build_torch_loop_adapter_suite = _models_mod.build_torch_loop_adapter_suite
 estimate_tier2_adapter_params = _models_mod.estimate_tier2_adapter_params
 
+RawSafetensorsIndex = _weights_io_mod.RawSafetensorsIndex
 load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
 materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
+
+SafetensorsEngramBank = _dsv41_mod.SafetensorsEngramBank
+build_dsv41_embed_torch = _dsv41_mod.build_dsv41_embed_torch
+build_dsv41_head_norm_torch = _dsv41_mod.build_dsv41_head_norm_torch
+dsv41_empty_kv_state_torch = _dsv41_mod.dsv41_empty_kv_state_torch
+dsv41_final_collapse_torch = _dsv41_mod.dsv41_final_collapse_torch
+dsv41_init_streams_torch = _dsv41_mod.dsv41_init_streams_torch
+load_dsv41_config = _dsv41_mod.load_dsv41_config
+load_dsv41_layer_torch = _dsv41_mod.load_dsv41_layer_torch
+load_dsv41_tokenizer = _dsv41_mod.load_dsv41_tokenizer
 
 app = modal_sdk.App("ds41-train-rlvr-tier2")
 
@@ -128,7 +140,7 @@ rlvr_image = (
     .entrypoint([])
     .uv_pip_install(
         "torch>=2.6.0",
-        "transformers>=4.51.0",
+        "tokenizers>=0.20.0",
         "safetensors>=0.4.5",
         "datasets>=3.0.0",
         "peft>=0.14.0",
@@ -774,7 +786,6 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
     import torch
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint as grad_ckpt
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     run_name = str(config_dict.get("run_name") or "rlvr_tier2")
     max_steps = int(config_dict.get("max_steps", 1200))
@@ -818,64 +829,40 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
     devices = [f"cuda:{i}" for i in range(num_devices)] if torch.cuda.is_available() else ["cpu"]
     compute_dtype = torch.bfloat16
 
-    tokenizer = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id or 0
-    model_cfg = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    hidden_size = int(getattr(model_cfg, "hidden_size", DS41_ARCH.hidden_size))
-    weight_map = load_safetensors_weight_map(base_dir)
+    # Direct JSON config + Rust tokenizers + native DeepSeek-V4.1 model (NEVER calls AutoConfig!)
+    model_cfg = load_dsv41_config(base_dir)
+    tokenizer = load_dsv41_tokenizer(base_dir, config=model_cfg)
+    hidden_size = int(model_cfg.hidden_size)
+    raw_index = RawSafetensorsIndex(base_dir, max_cached_shards=2)
+    engram_bank = SafetensorsEngramBank(
+        base_dir,
+        model_cfg,
+        index=raw_index,
+        token_map_cache_path=run_dir / "engram_token_map.u32",
+    )
 
-    with torch.device("meta"):
-        skeleton = AutoModelForCausalLM.from_config(model_cfg, trust_remote_code=True)
-    backbone = getattr(skeleton, "model", skeleton)
-    embed_tokens = backbone.embed_tokens
-    layers = backbone.layers
-    final_norm = getattr(backbone, "norm", None)
-    lm_head = getattr(skeleton, "lm_head", None)
-    rotary_emb = getattr(backbone, "rotary_emb", None)
-
-    num_layers = len(layers)
+    num_layers = int(model_cfg.num_hidden_layers)
+    layers: Dict[int, Any] = {}
     layer_device: Dict[int, str] = {}
     for l_idx in range(num_layers):
         dev = devices[(l_idx * len(devices)) // max(1, num_layers)]
         layer_device[l_idx] = dev
-        materialize_module_from_safetensors(
-            layers[l_idx],
-            f"model.layers.{l_idx}.",
-            weight_map,
+        layer_mod, _ = load_dsv41_layer_torch(
+            raw_index,
+            l_idx,
+            model_cfg,
             device=dev,
             dtype=compute_dtype,
-            keep_quantized_frozen=True,
-            engram_cpu_offload=True,
         )
-        for p in layers[l_idx].parameters():
+        layers[l_idx] = layer_mod
+        for p in layer_mod.parameters():
             p.requires_grad_(False)
 
-    materialize_module_from_safetensors(
-        embed_tokens, "model.embed_tokens.", weight_map, device=devices[0], dtype=compute_dtype, keep_quantized_frozen=True, engram_cpu_offload=True
-    )
-    for p in embed_tokens.parameters():
-        p.requires_grad_(False)
-
+    embed_tokens = build_dsv41_embed_torch(raw_index, device=devices[0], dtype=compute_dtype)
     head_device = devices[-1]
-    if final_norm is not None:
-        materialize_module_from_safetensors(
-            final_norm, "model.norm.", weight_map, device=head_device, dtype=compute_dtype, keep_quantized_frozen=False, engram_cpu_offload=False
-        )
-        for p in final_norm.parameters():
-            p.requires_grad_(False)
-    if lm_head is not None:
-        materialize_module_from_safetensors(
-            lm_head, "lm_head.", weight_map, device=head_device, dtype=compute_dtype, keep_quantized_frozen=True, engram_cpu_offload=False
-        )
-        for p in lm_head.parameters():
-            p.requires_grad_(False)
-    if rotary_emb is not None:
-        materialize_module_from_safetensors(
-            rotary_emb, "model.rotary_emb.", weight_map, device=devices[0], dtype=compute_dtype, keep_quantized_frozen=False, engram_cpu_offload=False
-        )
-        for p in rotary_emb.parameters():
-            p.requires_grad_(False)
+    final_norm_w, lm_head = build_dsv41_head_norm_torch(raw_index, device=head_device, dtype=compute_dtype)
+    # Release full shard LRU byte buffers while keeping lightweight header metadata for Engram os.pread
+    raw_index.close()
 
     consumer_start = min(DS41_ARCH.consumer_start, num_layers - 1)
     consumer_end = min(DS41_ARCH.consumer_end, num_layers - 1)
@@ -884,8 +871,8 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
         layers=layers,
         layer_device_map=layer_device,
         hidden_size=hidden_size,
-        n_streams=DS41_ARCH.hc_streams,
-        num_routed_experts=DS41_ARCH.num_routed_experts,
+        n_streams=model_cfg.hc_mult,
+        num_routed_experts=model_cfg.n_routed_experts,
         core_start=DS41_ARCH.loop_core_start,
         core_end=min(DS41_ARCH.loop_core_end, consumer_end),
         coda_start=DS41_ARCH.coda_start,
@@ -926,80 +913,129 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
                 optimizer.load_state_dict(st["optimizer"])
             start_step = int(st.get("step", 0))
 
-    layer_sig_flags: Dict[int, Tuple[bool, bool]] = {}
-    for l_idx in range(num_layers):
-        params = inspect.signature(layers[l_idx].forward).parameters
-        var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        layer_sig_flags[l_idx] = (
-            var_kw or "position_embeddings" in params,
-            var_kw or "input_ids" in params,
-        )
-
     def _run_layers(
         h_in: torch.Tensor,
+        pre_in: torch.Tensor,
+        skv_in: torch.Tensor,
+        ik_in: torch.Tensor,
+        sel_in: torch.Tensor,
+        cand_in: torch.Tensor,
         start_l: int,
         end_l: int,
         *,
-        ids_ref: Optional[torch.Tensor] = None,
+        hashes_np: Optional[Any] = None,
         ckpt: bool = False,
-    ) -> torch.Tensor:
-        h = h_in
-        bsz, seq_l = h.shape[0], h.shape[1]
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h, pre, skv, ik, sel, cand = h_in, pre_in, skv_in, ik_in, sel_in, cand_in
         for l_idx in range(start_l, end_l + 1):
             dev = layer_device[l_idx]
             h = h.to(device=dev, dtype=compute_dtype)
-            pos_ids = torch.arange(seq_l, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
-            causal = torch.triu(
-                torch.full((seq_l, seq_l), float("-inf"), device=dev, dtype=compute_dtype),
-                diagonal=1,
-            ).unsqueeze(0).unsqueeze(0)
-            accepts_pe, accepts_ids = layer_sig_flags[l_idx]
-            pos_emb = None
-            if rotary_emb is not None and accepts_pe:
-                rot_dev = next(rotary_emb.parameters(), torch.empty(0, device=dev)).device
-                pe = rotary_emb(h.detach().to(rot_dev), pos_ids.to(rot_dev))
-                pos_emb = tuple(t.to(dev) for t in pe) if isinstance(pe, tuple) else pe.to(dev)
-            ids_dev = ids_ref.to(device=dev) if (ids_ref is not None and accepts_ids) else None
+            pre = pre.to(device=dev, dtype=torch.float32)
+            skv = skv.to(device=dev, dtype=compute_dtype)
+            ik = ik.to(device=dev, dtype=compute_dtype)
+            sel = sel.to(device=dev, dtype=torch.int32)
+            cand = cand.to(device=dev, dtype=torch.uint8)
+            eng_rows = None
+            if (
+                hashes_np is not None
+                and l_idx in model_cfg.engram_layer_ids
+                and engram_bank.has_layer_table(l_idx)
+            ):
+                eng_rows = engram_bank.gather_torch(l_idx, hashes_np, device=dev, dtype=compute_dtype)
 
-            def _call(x_arg: torch.Tensor, _l: int = l_idx, _m: torch.Tensor = causal, _p: torch.Tensor = pos_ids, _pe: Any = pos_emb, _ids: Any = ids_dev) -> torch.Tensor:
-                kw: Dict[str, Any] = {"attention_mask": _m, "position_ids": _p, "use_cache": False}
-                if _pe is not None:
-                    kw["position_embeddings"] = _pe
-                if _ids is not None:
-                    kw["input_ids"] = _ids
-                try:
-                    out = layers[_l](x_arg, **kw)
-                except TypeError:
-                    kw.pop("input_ids", None)
-                    kw.pop("position_embeddings", None)
-                    out = layers[_l](x_arg, **kw)
-                return out[0] if isinstance(out, tuple) else out
+            layer_mod = layers[l_idx]
+
+            def _call(
+                x_h: torch.Tensor,
+                x_pre: torch.Tensor,
+                x_skv: torch.Tensor,
+                x_ik: torch.Tensor,
+                x_sel: torch.Tensor,
+                x_cand: torch.Tensor,
+                _mod: Any = layer_mod,
+                _eng: Any = eng_rows,
+            ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                return _mod(x_h, x_pre, x_skv, x_ik, x_sel, x_cand, engram_rows=_eng, select_index=True)
 
             if ckpt and h.requires_grad:
-                h = grad_ckpt(_call, h, use_reentrant=False)
+                h, pre, skv, ik, sel, cand = grad_ckpt(
+                    _call, h, pre, skv, ik, sel, cand, use_reentrant=False
+                )
             else:
-                h = _call(h)
-        return h
+                h, pre, skv, ik, sel, cand = _call(h, pre, skv, ik, sel, cand)
+        return h, pre, skv, ik, sel, cand
 
     def _forward_looped_logits(input_ids: torch.Tensor, *, depth: int, with_grad: bool) -> torch.Tensor:
+        hashes_np = engram_bank.hashes(input_ids)
         with torch.no_grad():
-            h = embed_tokens(input_ids.to(device=devices[0])).to(dtype=compute_dtype)
+            emb = embed_tokens(input_ids.to(device=devices[0])).to(dtype=compute_dtype)
+            h0, pre0 = dsv41_init_streams_torch(emb, hc_mult=model_cfg.hc_mult)
+            skv0, ik0, sel0, cand0 = dsv41_empty_kv_state_torch(
+                int(input_ids.shape[0]),
+                int(input_ids.shape[1]),
+                model_cfg,
+                device=devices[0],
+                dtype=compute_dtype,
+            )
             controller.set_mode(core=False, coda=False, pass_idx=0)
-            h = _run_layers(h, 0, min(DS41_ARCH.loop_core_start - 1, consumer_end), ids_ref=input_ids, ckpt=False)
-        anchor = h.detach()
-        h = anchor.clone().requires_grad_(with_grad)
+            anchor_h, anchor_pre, skv_a, ik_a, sel_a, cand_a = _run_layers(
+                h0,
+                pre0,
+                skv0,
+                ik0,
+                sel0,
+                cand0,
+                0,
+                min(DS41_ARCH.loop_core_start - 1, consumer_end),
+                hashes_np=hashes_np,
+                ckpt=False,
+            )
+        anchor_h = anchor_h.detach()
+        anchor_pre = anchor_pre.detach()
+        h = anchor_h.clone().requires_grad_(with_grad)
+
         controller.set_mode(core=True, coda=False, pass_idx=0)
-        h = _run_layers(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end), ckpt=with_grad and use_grad_ckpt)
+        h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layers(
+            h,
+            anchor_pre,
+            skv_a,
+            ik_a,
+            sel_a,
+            cand_a,
+            DS41_ARCH.loop_core_start,
+            min(DS41_ARCH.loop_core_end, consumer_end),
+            ckpt=with_grad and use_grad_ckpt,
+        )
         for p in range(1, depth):
-            h = controller.entry_gate(anchor.to(h.device), h, pass_idx=p)
+            h = controller.entry_gate(anchor_h.to(h.device), h, pass_idx=p)
             controller.set_mode(core=True, coda=False, pass_idx=p)
-            h = _run_layers(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end), ckpt=with_grad and use_grad_ckpt)
+            h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layers(
+                h,
+                anchor_pre,
+                skv_a,
+                ik_a,
+                sel_a,
+                cand_a,
+                DS41_ARCH.loop_core_start,
+                min(DS41_ARCH.loop_core_end, consumer_end),
+                ckpt=with_grad and use_grad_ckpt,
+            )
         controller.set_mode(core=False, coda=True, pass_idx=0)
-        h = _run_layers(h, DS41_ARCH.coda_start, consumer_end, ckpt=with_grad and use_grad_ckpt)
-        h = h.to(device=head_device, dtype=compute_dtype)
-        if final_norm is not None:
-            h = final_norm(h)
-        return lm_head(h) if lm_head is not None else h
+        h, pre_curr, _, _, _, _ = _run_layers(
+            h,
+            pre_curr,
+            skv_p,
+            ik_p,
+            sel_p,
+            cand_p,
+            DS41_ARCH.coda_start,
+            consumer_end,
+            ckpt=with_grad and use_grad_ckpt,
+        )
+        h_head = h.to(device=head_device, dtype=compute_dtype)
+        pre_head = pre_curr.to(device=head_device, dtype=torch.float32)
+        h_collapsed = dsv41_final_collapse_torch(h_head, pre_head, final_norm_w, eps=model_cfg.rms_norm_eps)
+        return lm_head(h_collapsed)
 
     def _sequence_completion_logp(full_ids: torch.Tensor, prompt_len: int, *, with_grad: bool) -> torch.Tensor:
         ctx = torch.enable_grad() if with_grad else torch.no_grad()

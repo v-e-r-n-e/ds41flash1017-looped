@@ -46,8 +46,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, ``cost``, and ``weights_io`` without colliding with third-party ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, ``weights_io``, and ``dsv41_model`` safely."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -73,10 +73,11 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
         importlib.import_module(f"{pkg}.config"),
         importlib.import_module(f"{pkg}.cost"),
         importlib.import_module(f"{pkg}.weights_io"),
+        importlib.import_module(f"{pkg}.dsv41_model"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod, _weights_io_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _weights_io_mod, _dsv41_mod = _import_local_modal_submodules()
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -103,8 +104,17 @@ estimate_job_cost = _cost_mod.estimate_job_cost
 estimate_vram_budget = _cost_mod.estimate_vram_budget
 format_preflight_banner = _cost_mod.format_preflight_banner
 
+RawSafetensorsIndex = _weights_io_mod.RawSafetensorsIndex
 load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
 materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
+
+SafetensorsEngramBank = _dsv41_mod.SafetensorsEngramBank
+build_dsv41_embed_torch = _dsv41_mod.build_dsv41_embed_torch
+dsv41_empty_kv_state_torch = _dsv41_mod.dsv41_empty_kv_state_torch
+dsv41_init_streams_torch = _dsv41_mod.dsv41_init_streams_torch
+load_dsv41_config = _dsv41_mod.load_dsv41_config
+load_dsv41_layer_torch = _dsv41_mod.load_dsv41_layer_torch
+load_dsv41_tokenizer = _dsv41_mod.load_dsv41_tokenizer
 
 app = modal_sdk.App("ds41-precompute-l20")
 
@@ -115,7 +125,7 @@ precompute_image = (
     .entrypoint([])
     .uv_pip_install(
         "torch>=2.6.0",
-        "transformers>=4.51.0",
+        "tokenizers>=0.20.0",
         "safetensors>=0.4.5",
         "datasets>=3.0.0",
         "huggingface_hub[hf_xet]>=1.0.0",
@@ -863,8 +873,8 @@ def precompute_l20_remote(
     to ``/vol/l20-cache``, and commits after every shard.
     """
     import torch
+    import torch.nn.functional as F
     from safetensors.torch import save_file as save_safetensors
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_dtype = torch.bfloat16
@@ -916,20 +926,18 @@ def precompute_l20_remote(
     manifest_path = cache_dir / "l20_manifest.json"
     existing_shards = load_resumable_manifest(manifest_path, expected_format="safetensors")
 
-    tokenizer = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id or 0
-    model_cfg = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    weight_map = _load_safetensors_weight_map(base_dir)
+    # Direct JSON config + Rust tokenizers.Tokenizer loader (NEVER calls transformers.AutoConfig!)
+    model_cfg = load_dsv41_config(base_dir)
+    tokenizer = load_dsv41_tokenizer(base_dir, config=model_cfg)
+    raw_index = RawSafetensorsIndex(base_dir, max_cached_shards=2)
+    engram_bank = SafetensorsEngramBank(
+        base_dir,
+        model_cfg,
+        index=raw_index,
+        token_map_cache_path=cache_dir / "engram_token_map.u32",
+    )
 
-    with torch.device("meta"):
-        skeleton = AutoModelForCausalLM.from_config(model_cfg, trust_remote_code=True)
-    backbone = getattr(skeleton, "model", skeleton)
-    embed_tokens = backbone.embed_tokens
-    layers = backbone.layers
-    rotary_emb = getattr(backbone, "rotary_emb", None)
-
-    encoder_end = min(DS41_ARCH.encoder_end, len(layers) - 1)
+    encoder_end = min(DS41_ARCH.encoder_end, model_cfg.num_hidden_layers - 1)
     layer_chunks = compute_layer_chunks(
         encoder_start=DS41_ARCH.encoder_start,
         encoder_end=encoder_end,
@@ -939,213 +947,248 @@ def precompute_l20_remote(
     completed_this_run = 0
     skipped_verified = 0
     total_tokens_written = 0
-    quant_summary = {"fp8_modules": 0, "mxfp4_modules": 0, "engram_cpu_tensors": 0}
+    quant_summary = {"fp8_modules": 0, "mxfp4_experts": 0, "engram_modules": 0}
 
-    for shard_idx in range(total_shards):
-        shard_name = f"l20_shard_{shard_idx:05d}.safetensors"
-        meta_name = f"l20_shard_{shard_idx:05d}.meta.json"
+    try:
+        for shard_idx in range(total_shards):
+            shard_name = f"l20_shard_{shard_idx:05d}.safetensors"
+            meta_name = f"l20_shard_{shard_idx:05d}.meta.json"
 
-        if is_shard_verified(cache_dir, shard_name, meta_name, existing_shards):
-            skipped_verified += 1
-            continue
-        if completed_this_run >= max_steps:
-            break
+            if is_shard_verified(cache_dir, shard_name, meta_name, existing_shards):
+                skipped_verified += 1
+                continue
+            if completed_this_run >= max_steps:
+                break
 
-        start = shard_idx * shard_size_samples
-        batch_records = prompt_records[start : start + shard_size_samples]
-        if not batch_records:
-            break
+            start = shard_idx * shard_size_samples
+            batch_records = prompt_records[start : start + shard_size_samples]
+            if not batch_records:
+                break
 
-        domain_counts: Dict[str, int] = {}
-        for rec in batch_records:
-            d = str(rec["domain"])
-            domain_counts[d] = domain_counts.get(d, 0) + 1
+            domain_counts: Dict[str, int] = {}
+            for rec in batch_records:
+                d = str(rec["domain"])
+                domain_counts[d] = domain_counts.get(d, 0) + 1
 
-        # Tokenize full_text and compute exact prompt boundary for SFT completion loss_mask
-        micro_batches: List[Tuple[Any, Any, List[int], List[int]]] = []
-        for mb_start in range(0, len(batch_records), max(1, micro_batch_size)):
-            mb_recs = batch_records[mb_start : mb_start + micro_batch_size]
-            mb_full = [r["full_text"] for r in mb_recs]
-            enc = tokenizer(
-                mb_full,
-                padding=True,
-                truncation=True,
-                max_length=avg_seq_len,
-                return_tensors="pt",
-            )
-            mb_prompt_lens: List[int] = []
-            mb_domain_ids: List[int] = []
-            for r in mb_recs:
-                mb_domain_ids.append(int(r.get("domain_id", DOMAIN_TO_ID["general_instruct"])))
-                if r.get("completion"):
-                    p_ids = tokenizer(r["prompt"], truncation=True, max_length=avg_seq_len, add_special_tokens=True)["input_ids"]
-                    mb_prompt_lens.append(len(p_ids))
-                else:
-                    mb_prompt_lens.append(0)
-            micro_batches.append((enc["input_ids"], enc["attention_mask"], mb_prompt_lens, mb_domain_ids))
-
-        # Step 1: Stream embed_tokens over all micro-batches in this shard
-        _materialize_prefix_to_module(
-            embed_tokens,
-            "model.embed_tokens.",
-            weight_map,
-            device=device,
-            dtype=compute_dtype,
-            keep_quantized_frozen=True,
-            engram_cpu_offload=True,
-        )
-        hidden_buffers: List[Any] = []
-        with torch.inference_mode():
-            for input_ids, _, _, _ in micro_batches:
-                h = embed_tokens(input_ids.to(device=device, non_blocking=True)).to(dtype=compute_dtype)
-                hidden_buffers.append(h.cpu())
-        _release_module_to_meta(embed_tokens)
-
-        # Step 2: Stream encoder layer chunks L0..L20 through H200 VRAM (FP8/MXFP4 + Engram CPU offload)
-        if rotary_emb is not None:
-            _materialize_prefix_to_module(
-                rotary_emb,
-                "model.rotary_emb.",
-                weight_map,
-                device=device,
-                dtype=compute_dtype,
-                keep_quantized_frozen=False,
-                engram_cpu_offload=False,
-            )
-
-        for chunk_start, chunk_end in layer_chunks:
-            for layer_idx in range(chunk_start, chunk_end + 1):
-                st = _materialize_prefix_to_module(
-                    layers[layer_idx],
-                    f"model.layers.{layer_idx}.",
-                    weight_map,
-                    device=device,
-                    dtype=compute_dtype,
-                    keep_quantized_frozen=True,
-                    engram_cpu_offload=True,
+            # Tokenize each sequence unpadded (exact causal prefix matching mlx-stq-trainer, zero pad waste)
+            seq_items: List[Tuple[torch.Tensor, int, int, Any]] = []
+            for rec in batch_records:
+                ids_list = tokenizer.encode(
+                    rec["full_text"],
+                    add_special_tokens=True,
+                    truncation=True,
+                    max_length=avg_seq_len,
                 )
-                if completed_this_run == 0:
-                    quant_summary["fp8_modules"] += st["fp8_modules"]
-                    quant_summary["mxfp4_modules"] += st["mxfp4_modules"]
-                    quant_summary["engram_cpu_tensors"] += st["engram_cpu_tensors"]
-
-            with torch.inference_mode():
-                for mb_idx, (input_ids, attn_mask, _, _) in enumerate(micro_batches):
-                    h = hidden_buffers[mb_idx].to(device=device, dtype=compute_dtype, non_blocking=True)
-                    ids_dev = input_ids.to(device=device, non_blocking=True)
-                    bsz, seq_len = input_ids.shape
-                    pos_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
-                    causal = torch.triu(
-                        torch.full((seq_len, seq_len), float("-inf"), device=device, dtype=compute_dtype),
-                        diagonal=1,
+                if len(ids_list) <= 1:
+                    continue
+                if rec.get("completion"):
+                    p_ids = tokenizer.encode(
+                        rec["prompt"],
+                        add_special_tokens=True,
+                        truncation=True,
+                        max_length=avg_seq_len,
                     )
-                    mask_4d = causal.unsqueeze(0).unsqueeze(0).expand(bsz, 1, seq_len, seq_len)
-                    pad_mask = (attn_mask.to(device=device) == 0).unsqueeze(1).unsqueeze(2)
-                    mask_4d = mask_4d.masked_fill(pad_mask, float("-inf"))
-                    pos_emb = rotary_emb(h, pos_ids) if rotary_emb is not None else None
+                    p_len = min(len(p_ids), max(0, len(ids_list) - 2))
+                else:
+                    p_len = 0
+                dom_id = int(rec.get("domain_id", DOMAIN_TO_ID["general_instruct"]))
+                ids_t = torch.tensor(ids_list, dtype=torch.long).unsqueeze(0)  # [1, S]
+                hashes_np = engram_bank.hashes(ids_t)
+                seq_items.append((ids_t, p_len, dom_id, hashes_np))
 
-                    for layer_idx in range(chunk_start, chunk_end + 1):
-                        h = _forward_encoder_layer(
-                            layers[layer_idx],
-                            h,
-                            mask_4d=mask_4d,
-                            pos_ids=pos_ids,
-                            pos_emb=pos_emb,
-                            input_ids=ids_dev,
+            if not seq_items:
+                continue
+
+            # Step 1: Embed all sequences in this shard via official `embed.weight` -> 4-stream mHC init
+            embed_tokens = build_dsv41_embed_torch(raw_index, device=device, dtype=compute_dtype)
+            seq_states: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            with torch.inference_mode():
+                for ids_t, _, _, _ in seq_items:
+                    emb = embed_tokens(ids_t.to(device=device, non_blocking=True)).to(dtype=compute_dtype)
+                    h0, pre0 = dsv41_init_streams_torch(emb, hc_mult=model_cfg.hc_mult)
+                    skv0, ik0, sel0, cand0 = dsv41_empty_kv_state_torch(
+                        1, int(ids_t.shape[1]), model_cfg, device="cpu", dtype=compute_dtype
+                    )
+                    seq_states.append((h0.cpu(), pre0.cpu(), skv0, ik0, sel0, cand0))
+            del embed_tokens
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Step 2: Stream official DeepSeek-V4.1 encoder chunks L0..L20 (FP8 trunks + MXFP4 experts + os.pread Engram)
+            for chunk_start, chunk_end in layer_chunks:
+                chunk_layers: Dict[int, Any] = {}
+                for layer_idx in range(chunk_start, chunk_end + 1):
+                    layer_mod, st = load_dsv41_layer_torch(
+                        raw_index,
+                        layer_idx,
+                        model_cfg,
+                        device=device,
+                        dtype=compute_dtype,
+                    )
+                    chunk_layers[layer_idx] = layer_mod
+                    if completed_this_run == 0:
+                        quant_summary["fp8_modules"] += st["fp8_modules"]
+                        quant_summary["mxfp4_experts"] += st["mxfp4_experts"]
+                        quant_summary["engram_modules"] += st["engram_modules"]
+
+                with torch.inference_mode():
+                    for s_i, (_, _, _, hashes_np) in enumerate(seq_items):
+                        h, pre_lag, shared_kv, index_keys, selected, candidates = seq_states[s_i]
+                        h = h.to(device=device, dtype=compute_dtype, non_blocking=True)
+                        pre_lag = pre_lag.to(device=device, dtype=torch.float32, non_blocking=True)
+                        shared_kv = shared_kv.to(device=device, dtype=compute_dtype, non_blocking=True)
+                        index_keys = index_keys.to(device=device, dtype=compute_dtype, non_blocking=True)
+                        selected = selected.to(device=device, dtype=torch.int32, non_blocking=True)
+                        candidates = candidates.to(device=device, dtype=torch.uint8, non_blocking=True)
+
+                        for layer_idx in range(chunk_start, chunk_end + 1):
+                            eng_rows = None
+                            if (
+                                layer_idx in model_cfg.engram_layer_ids
+                                and engram_bank.has_layer_table(layer_idx)
+                            ):
+                                eng_rows = engram_bank.gather_torch(
+                                    layer_idx, hashes_np, device=device, dtype=compute_dtype
+                                )
+                            h, pre_lag, shared_kv, index_keys, selected, candidates = chunk_layers[layer_idx](
+                                h,
+                                pre_lag,
+                                shared_kv,
+                                index_keys,
+                                selected,
+                                candidates,
+                                engram_rows=eng_rows,
+                                select_index=True,
+                            )
+
+                        seq_states[s_i] = (
+                            h.to(dtype=compute_dtype).cpu(),
+                            pre_lag.to(dtype=torch.float32).cpu(),
+                            shared_kv.to(dtype=compute_dtype).cpu(),
+                            index_keys.to(dtype=compute_dtype).cpu(),
+                            selected.to(dtype=torch.int32).cpu(),
+                            candidates.to(dtype=torch.uint8).cpu(),
                         )
 
-                    hidden_buffers[mb_idx] = h.to(dtype=compute_dtype).cpu()
+                del chunk_layers
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            for layer_idx in range(chunk_start, chunk_end + 1):
-                _release_module_to_meta(layers[layer_idx])
+            # Step 3: Pack unpadded L20 4-stream states + pre_lag + L20 shared_kv/indexer state atomically
+            token_states_list: List[torch.Tensor] = []
+            token_pre_list: List[torch.Tensor] = []
+            token_shared_kv_list: List[torch.Tensor] = []
+            token_index_keys_list: List[torch.Tensor] = []
+            token_selected_list: List[torch.Tensor] = []
+            token_candidates_list: List[torch.Tensor] = []
+            token_ids_list: List[torch.Tensor] = []
+            loss_mask_list: List[torch.Tensor] = []
+            domain_ids_out: List[int] = []
+            sample_offsets: List[int] = [0]
+            running_tokens = 0
 
-        # Step 3: Pack unpadded tokens into [N_tokens, hc_streams, hidden_size] BF16 + atomic save
-        token_states_list: List[Any] = []
-        token_ids_list: List[Any] = []
-        loss_mask_list: List[Any] = []
-        domain_ids_out: List[int] = []
-        sample_offsets: List[int] = [0]
-        running_tokens = 0
+            max_sel_k = max((int(st[4].shape[-1]) for st in seq_states), default=0)
+            max_cand_p = max((int(st[5].shape[-1]) for st in seq_states), default=0)
 
-        for mb_idx, (input_ids, attn_mask, mb_prompt_lens, mb_domain_ids) in enumerate(micro_batches):
-            h_mb = hidden_buffers[mb_idx]
-            for row in range(input_ids.shape[0]):
-                valid_len = int(attn_mask[row].sum().item())
-                if valid_len <= 1:
-                    continue
-                h_row = h_mb[row, :valid_len]
-                if h_row.ndim == 2:
-                    if h_row.shape[-1] == DS41_ARCH.hc_streams * int(getattr(model_cfg, "hidden_size", DS41_ARCH.hidden_size)):
-                        h_row = h_row.view(valid_len, DS41_ARCH.hc_streams, -1)
-                    else:
-                        h_row = h_row.unsqueeze(1).expand(valid_len, DS41_ARCH.hc_streams, h_row.shape[-1]).contiguous()
-                p_len = min(mb_prompt_lens[row], max(0, valid_len - 2))
+            for s_i, (ids_t, p_len, dom_id, _) in enumerate(seq_items):
+                h, pre_lag, shared_kv, index_keys, selected, candidates = seq_states[s_i]
+                valid_len = int(ids_t.shape[1])
                 l_mask = torch.ones((valid_len,), dtype=torch.uint8)
                 if p_len > 0:
                     l_mask[:p_len] = 0
-                token_states_list.append(h_row.to(dtype=torch.bfloat16).contiguous())
-                token_ids_list.append(input_ids[row, :valid_len].to(dtype=torch.int32).contiguous())
+
+                token_states_list.append(h[0, :valid_len].to(dtype=torch.bfloat16).contiguous())
+                token_pre_list.append(pre_lag[0, :valid_len].to(dtype=torch.float32).contiguous())
+                if shared_kv.shape[1] == valid_len:
+                    token_shared_kv_list.append(shared_kv[0, :valid_len].to(dtype=torch.bfloat16).contiguous())
+                else:
+                    token_shared_kv_list.append(
+                        torch.zeros((valid_len, model_cfg.head_dim), dtype=torch.bfloat16)
+                    )
+                if index_keys.shape[1] == valid_len:
+                    token_index_keys_list.append(index_keys[0, :valid_len].to(dtype=torch.bfloat16).contiguous())
+                else:
+                    token_index_keys_list.append(
+                        torch.zeros((valid_len, model_cfg.index_head_dim), dtype=torch.bfloat16)
+                    )
+                if max_sel_k > 0:
+                    sel_row = selected[0, :valid_len].to(dtype=torch.int32)
+                    if sel_row.shape[-1] < max_sel_k:
+                        sel_row = F.pad(sel_row, (0, max_sel_k - sel_row.shape[-1]), value=-1)
+                    token_selected_list.append(sel_row.contiguous())
+                if max_cand_p > 0:
+                    cand_row = candidates[0, :valid_len].to(dtype=torch.uint8)
+                    if cand_row.shape[-1] < max_cand_p:
+                        cand_row = F.pad(cand_row, (0, max_cand_p - cand_row.shape[-1]), value=0)
+                    token_candidates_list.append(cand_row.contiguous())
+
+                token_ids_list.append(ids_t[0, :valid_len].to(dtype=torch.int32).contiguous())
                 loss_mask_list.append(l_mask)
-                domain_ids_out.append(mb_domain_ids[row])
+                domain_ids_out.append(dom_id)
                 running_tokens += valid_len
                 sample_offsets.append(running_tokens)
 
-        shard_states = torch.cat(token_states_list, dim=0).contiguous()
-        shard_ids = torch.cat(token_ids_list, dim=0).contiguous()
-        shard_loss_mask = torch.cat(loss_mask_list, dim=0).contiguous()
-        shard_offsets = torch.tensor(sample_offsets, dtype=torch.int64)
-        shard_domain_ids = torch.tensor(domain_ids_out, dtype=torch.int32)
-
-        shard_path = cache_dir / shard_name
-        tmp_shard = cache_dir / f".{shard_name}.tmp"
-        save_safetensors(
-            {
+            shard_states = torch.cat(token_states_list, dim=0).contiguous()
+            shard_payload: Dict[str, torch.Tensor] = {
                 "l20_states": shard_states,
-                "input_ids": shard_ids,
-                "loss_mask": shard_loss_mask,
-                "sample_offsets": shard_offsets,
-                "domain_ids": shard_domain_ids,
-            },
-            str(tmp_shard),
-        )
-        tmp_shard.replace(shard_path)
+                "l20_pre": torch.cat(token_pre_list, dim=0).contiguous(),
+                "l20_shared_kv": torch.cat(token_shared_kv_list, dim=0).contiguous(),
+                "l20_index_keys": torch.cat(token_index_keys_list, dim=0).contiguous(),
+                "input_ids": torch.cat(token_ids_list, dim=0).contiguous(),
+                "loss_mask": torch.cat(loss_mask_list, dim=0).contiguous(),
+                "sample_offsets": torch.tensor(sample_offsets, dtype=torch.int64),
+                "domain_ids": torch.tensor(domain_ids_out, dtype=torch.int32),
+            }
+            if token_selected_list:
+                shard_payload["l20_selected"] = torch.cat(token_selected_list, dim=0).contiguous()
+            if token_candidates_list:
+                shard_payload["l20_candidates"] = torch.cat(token_candidates_list, dim=0).contiguous()
 
-        n_tokens, hc_streams, hidden_dim = shard_states.shape
-        shard_meta: Dict[str, Any] = {
-            "shard_name": shard_name,
-            "meta_name": meta_name,
-            "shard_index": shard_idx,
-            "format": "safetensors",
-            "num_samples": len(sample_offsets) - 1,
-            "num_tokens": int(n_tokens),
-            "shape": [int(n_tokens), int(hc_streams), int(hidden_dim)],
-            "dtype": "bfloat16",
-            "bytes_per_token": int(hc_streams * hidden_dim * 2),
-            "full_scale_bytes_per_token": DS41_ARCH.l20_state_bytes_per_token,
-            "size_bytes": shard_path.stat().st_size,
-            "sha256": _sha256_file(shard_path),
-            "domain_counts": domain_counts,
-            "dataset_source": dataset_source,
-            "base_revision": BASE_MODEL_REVISION,
-        }
-        meta_path = cache_dir / meta_name
-        tmp_meta = meta_path.with_suffix(".json.tmp")
-        tmp_meta.write_text(json.dumps(shard_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        tmp_meta.replace(meta_path)
+            shard_path = cache_dir / shard_name
+            tmp_shard = cache_dir / f".{shard_name}.tmp"
+            save_safetensors(shard_payload, str(tmp_shard))
+            tmp_shard.replace(shard_path)
 
-        existing_shards[shard_name] = shard_meta
-        save_resumable_manifest_atomic(
-            manifest_path,
-            shards=existing_shards,
-            total_shards=total_shards,
-            hc_streams=int(hc_streams),
-            base_revision=BASE_MODEL_REVISION,
-            shard_format="safetensors",
-        )
-        l20_cache_volume.commit()
+            n_tokens, hc_streams, hidden_dim = shard_states.shape
+            shard_meta: Dict[str, Any] = {
+                "shard_name": shard_name,
+                "meta_name": meta_name,
+                "shard_index": shard_idx,
+                "format": "safetensors",
+                "num_samples": len(sample_offsets) - 1,
+                "num_tokens": int(n_tokens),
+                "shape": [int(n_tokens), int(hc_streams), int(hidden_dim)],
+                "dtype": "bfloat16",
+                "bytes_per_token": int(hc_streams * hidden_dim * 2),
+                "full_scale_bytes_per_token": DS41_ARCH.l20_state_bytes_per_token,
+                "size_bytes": shard_path.stat().st_size,
+                "sha256": _sha256_file(shard_path),
+                "domain_counts": domain_counts,
+                "dataset_source": dataset_source,
+                "base_revision": BASE_MODEL_REVISION,
+            }
+            meta_path = cache_dir / meta_name
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            tmp_meta.write_text(json.dumps(shard_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            tmp_meta.replace(meta_path)
 
-        completed_this_run += 1
-        total_tokens_written += int(n_tokens)
+            existing_shards[shard_name] = shard_meta
+            save_resumable_manifest_atomic(
+                manifest_path,
+                shards=existing_shards,
+                total_shards=total_shards,
+                hc_streams=int(hc_streams),
+                base_revision=BASE_MODEL_REVISION,
+                shard_format="safetensors",
+            )
+            l20_cache_volume.commit()
+
+            completed_this_run += 1
+            total_tokens_written += int(n_tokens)
+    finally:
+        raw_index.close()
 
     return {
         "status": "ok",
