@@ -157,8 +157,8 @@ def create_mock_probe_env(
         )
         pub_keys_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    trust_store = flare_home / "trust-store.json"
-    trust_store.write_text("[]\n", encoding="utf-8")
+    trust_store = flare_home / "trust.toml"
+    trust_store.write_text("# Local Flare trust store\n", encoding="utf-8")
 
     env = os.environ.copy()
     env.update(
@@ -181,7 +181,7 @@ def write_test_flare_env(tmp: Path, overrides: dict[str, str] | None = None) -> 
     base = parse_env_file(FLARE_ENV_PATH)
     base["FLARE_HOME"] = str(tmp / "flare-loop")
     base["FLARE_PUBLISHER_KEYS_HOST"] = str(tmp / "flare-loop" / "flare-publisher-local.json")
-    base["FLARE_TRUST_STORE_HOST"] = str(tmp / "flare-loop" / "trust-store.json")
+    base["FLARE_TRUST_STORE_HOST"] = str(tmp / "flare-loop" / "trust.toml")
     if overrides:
         base.update(overrides)
     out = tmp / "test-flare-loop.env"
@@ -218,6 +218,8 @@ class TestFlareLoopEnv(unittest.TestCase):
         for key, want in expected.items():
             self.assertEqual(env.get(key), want, f"Mismatch for {key}")
         self.assertTrue(env.get("FLARE_PUBLISHER_KEYS_HOST", "").endswith("flare-publisher-local.json"))
+        self.assertTrue(env.get("FLARE_TRUST_STORE_HOST", "").endswith("trust.toml"))
+        self.assertTrue(env.get("FLARE_TRUST_STORE_CONTAINER", "").endswith("trust.toml"))
 
     def test_coexistence_with_stock_ds41_flare(self) -> None:
         env = parse_env_file(FLARE_ENV_PATH)
@@ -289,7 +291,7 @@ class TestFlareLoopSwitcher(unittest.TestCase):
                 "--memory-limit -1G",
                 "--prefix-cache-memory 112G",
                 "--publisher-keys /etc/flare/flare-publisher-local.json",
-                "--trust-store /etc/flare/trust-store.json",
+                "--trust-store /etc/flare/trust.toml",
                 "--offline",
                 "--loop-default-depth 2",
             ):
