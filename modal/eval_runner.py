@@ -149,7 +149,8 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
                 "FLARE_HOME": flare_dir,
             },
             "command": [
-                "flare-serve",
+                "flare",
+                "run",
                 "--model",
                 flare_dir,
                 "--served-model-name",
@@ -164,6 +165,7 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
                 "0.6",
                 "--scheduler-policy",
                 "throughput",
+                "--offline",
             ],
             "notes": "Stock Flare baseline (no --prefix-cache-disk, no --lossless-kv-compression).",
         }
@@ -208,7 +210,8 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
     # flare_loop
     mtp_ckpt = f"{CHECKPOINTS_MOUNT_PATH}/mtp_distill/{cfg.adapter_variant}"
     cmd = [
-        "flare-serve",
+        "flare",
+        "run",
         "--model",
         f"{flare_dir}-loop-{cfg.adapter_variant}",
         "--served-model-name",
@@ -217,9 +220,9 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
         "0.0.0.0",
         "--port",
         str(cfg.port),
-        "--loop-depth",
+        "--loop-default-depth",
         str(cfg.loop_depth),
-        "--loopcd-omega",
+        "--loop-cd-omega",
         str(cfg.loopcd_omega),
         "--mtp-draft-tokens",
         "7",
@@ -229,6 +232,8 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
         "throughput",
         "--publisher-keys",
         f"{WEIGHTS_MOUNT_PATH}/flare-publisher-local.json",
+        "--trust-store",
+        f"{WEIGHTS_MOUNT_PATH}/trust.toml",
         "--offline",
     ]
     if cfg.use_distilled_mtp:
@@ -239,7 +244,8 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
         "image": "ds41-flare-loop:local",
         "env": {
             "FLARE_MODEL": cfg.served_model_name,
-            "FLARE_LOOP_DEPTH": str(cfg.loop_depth),
+            "FLARE_LOOP_DEFAULT_DEPTH": str(cfg.loop_depth),
+            "FLARE_LOOP_CD_OMEGA": str(cfg.loopcd_omega),
             "FLARE_MTP_DRAFT_TOKENS": "7",
             "FLARE_MTP_BUDGET": "128",
             "FLARE_MTP_ALPHA": "0.6",

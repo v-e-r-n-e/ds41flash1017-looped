@@ -309,7 +309,15 @@ class TestEvalRunnerContract(unittest.TestCase):
         for prof, depth in (("stock", 1), ("flare_loop", 2)):
             spec = build_server_launch_spec(EvalRunnerConfig(profile=prof, loop_depth=depth))
             self.assertNotIn("--prefix-cache-disk", spec["command"])
+            self.assertEqual(spec["command"][:2], ["flare", "run"])
             self.assertIn("DeepSeek-V4.1-Flash", spec["command"])
+        loop_spec = build_server_launch_spec(EvalRunnerConfig(profile="flare_loop", loop_depth=2))
+        self.assertIn("--loop-default-depth", loop_spec["command"])
+        self.assertIn("--loop-cd-omega", loop_spec["command"])
+        self.assertIn("--trust-store", loop_spec["command"])
+        self.assertIn("/vol/weights/trust.toml", loop_spec["command"])
+        self.assertIn("--publisher-keys", loop_spec["command"])
+        self.assertIn("--offline", loop_spec["command"])
 
     def test_stock_rejects_loop_depth_gt_1(self) -> None:
         with self.assertRaises(ValueError):
