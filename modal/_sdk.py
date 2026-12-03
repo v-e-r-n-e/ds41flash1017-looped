@@ -56,6 +56,19 @@ class _StubImage:
         extra = f"({kwargs})" if kwargs else ""
         return _StubImage(self.base, self.steps + [f"pip:{','.join(packages)}{extra}"])
 
+    def uv_pip_install(self, *packages: Any, **kwargs: Any) -> "_StubImage":
+        flat: List[str] = []
+        for p in packages:
+            if isinstance(p, (list, tuple)):
+                flat.extend(str(x) for x in p)
+            else:
+                flat.append(str(p))
+        extra = f"({kwargs})" if kwargs else ""
+        return _StubImage(self.base, self.steps + [f"uv_pip:{','.join(flat)}{extra}"])
+
+    def entrypoint(self, entrypoint_commands: List[str]) -> "_StubImage":
+        return _StubImage(self.base, self.steps + [f"entrypoint:{entrypoint_commands}"])
+
     def env(self, vars_dict: Dict[str, str]) -> "_StubImage":
         keys = ",".join(sorted(vars_dict.keys()))
         return _StubImage(self.base, self.steps + [f"env:{keys}"])
@@ -125,6 +138,11 @@ class _StubFunctionWrapper:
             f"Cannot spawn Modal remote function '{self.__name__}' without the "
             "Modal SDK installed and authenticated."
         )
+
+    def with_options(self, **kwargs: Any) -> "_StubFunctionWrapper":
+        merged = dict(self.config)
+        merged.update({k: v for k, v in kwargs.items() if v is not None})
+        return _StubFunctionWrapper(self._fn, merged)
 
 
 class _StubApp:

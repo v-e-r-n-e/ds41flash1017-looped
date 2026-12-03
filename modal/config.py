@@ -33,6 +33,22 @@ BASE_MODEL_REVISION: str = "1bae0e1088993b9b82de08f59de5be5a34e42170"
 ADAPTER_REPO: str = "sliderforthewin/Looped-DeepSeek-V4.1-Flash"
 DEFAULT_ADAPTER_VARIANT: str = "R5-A@300"
 KNOWN_ADAPTER_VARIANTS: Tuple[str, ...] = ("R5-A@300", "R5-A@250", "R4-B'@200")
+# Verified upstream HF repository layout for sliderforthewin/Looped-DeepSeek-V4.1-Flash:
+# - Repo root hosts R5-A@300 (r5a-000300) directly: loop.json, entry.safetensors, core/, coda/
+# - Alternate checkpoints live under checkpoints/<name>/ (e.g. checkpoints/r5a-000250/)
+ADAPTER_VARIANT_SUBPATHS: Dict[str, str] = {
+    "R5-A@300": "",
+    "R5-A@250": "checkpoints/r5a-000250",
+    "R4-B'@200": "checkpoints/r4b-000200",
+}
+
+# Verified vLLM / vllm_loop cloud serving pins for DeepSeek-V4.1-Flash-1017
+# (deepseek_v41 architecture landed in vLLM >= 0.31.0; vllm_loop requires >= 0.34.0)
+VLLM_MIN_VERSION: str = "0.34.0"
+VLLM_CUDA_BASE_IMAGE: str = "nvidia/cuda:12.9.0-devel-ubuntu22.04"
+VLLM_LOOP_GIT_REPO: str = "https://github.com/jasontitus/mlx-stq-trainer.git"
+VLLM_LOOP_EVAL_GIT_REPO: str = "https://github.com/jasontitus/dsv41-loop-eval.git"
+VLLM_LOOP_PLUGIN_NAME: str = "dsv41_loop"
 
 FLARE_REPO: str = "local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE"
 FLARE_REVISION: str = "1a828e726b79adef9a686afd66a588567e20d96c"
