@@ -124,6 +124,7 @@ materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_sa
 build_dsv41_head_norm_torch = _dsv41_mod.build_dsv41_head_norm_torch
 dsv41_empty_kv_state_torch = _dsv41_mod.dsv41_empty_kv_state_torch
 dsv41_final_collapse_torch = _dsv41_mod.dsv41_final_collapse_torch
+is_triton_mxfp4_available = _dsv41_mod.is_triton_mxfp4_available
 load_dsv41_config = _dsv41_mod.load_dsv41_config
 load_dsv41_layer_torch = _dsv41_mod.load_dsv41_layer_torch
 
@@ -174,7 +175,7 @@ class SFTTrainConfig:
     checkpoint_every: int = 250
     seq_len: int = 8192
     micro_batch_size: int = 1
-    grad_accum_steps: int = 16
+    grad_accum_steps: int = 8         # Tier 1 default: 4; Tier 2 default: 8 (~4k-8k tok/step)
     learning_rate: float = 1.5e-4
     weight_decay: float = 0.01
     lora_rank: int = 96               # Tier 1: 8..32 (default 16); Tier 2: 64..128 (default 96)
@@ -192,6 +193,8 @@ class SFTTrainConfig:
     def validate(self) -> Any:
         if self.tier not in (1, 2):
             raise ValueError(f"tier must be 1 (pilot) or 2 (scaled), got {self.tier}")
+        if self.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
         if self.replay_ratio < MIN_MIXED_REPLAY_RATIO - 1e-9:
             raise ValueError(
                 f"replay_ratio ({self.replay_ratio:.2%}) must be >= {MIN_MIXED_REPLAY_RATIO:.0%} "
@@ -513,11 +516,17 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
     from safetensors.torch import load_file as st_load
     from torch.utils.checkpoint import checkpoint as grad_ckpt
 
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+
     run_name = str(config_dict.get("run_name") or (f"sft_tier{tier}"))
     max_steps = int(config_dict.get("max_steps", 400 if tier == 1 else 3500))
     checkpoint_every = int(config_dict.get("checkpoint_every", 100 if tier == 1 else 250))
     seq_len_cap = int(config_dict.get("seq_len", 4096 if tier == 1 else 8192))
-    grad_accum = max(1, int(config_dict.get("grad_accum_steps", 8 if tier == 1 else 16)))
+    grad_accum = max(1, int(config_dict.get("grad_accum_steps", 4 if tier == 1 else 8)))
     lr = float(config_dict.get("learning_rate", 1.5e-4))
     weight_decay = float(config_dict.get("weight_decay", 0.01))
     lora_rank = int(config_dict.get("lora_rank", 16 if tier == 1 else 96))
@@ -561,6 +570,7 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
     consumer_indices = list(range(consumer_start, consumer_end + 1))
 
     # Distribute frozen compressed (MXFP4 experts + BF16 trunk) consumer layers L21..L39 across GPUs
+    load_t0 = time.perf_counter()
     layers: Dict[int, Any] = {}
     layer_device: Dict[int, str] = {}
     quant_stats = {"fp8_modules": 0, "mxfp4_experts": 0}
@@ -614,6 +624,14 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
     trainable_params = [p for p in controller.parameters() if p.requires_grad]
     trainable_count = sum(int(p.numel()) for p in trainable_params)
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, betas=(0.9, 0.95), weight_decay=weight_decay)
+    load_s = time.perf_counter() - load_t0
+    triton_active = bool(is_triton_mxfp4_available())
+    print(
+        f"[sft] loaded {len(layers)} consumer layers on {len(devices)} device(s) in {load_s:.1f}s "
+        f"(fp8={quant_stats['fp8_modules']}, mxfp4_experts={quant_stats['mxfp4_experts']}, "
+        f"trainable={trainable_count / 1e6:.2f}M, grad_accum={grad_accum}, triton_mxfp4={triton_active})",
+        flush=True,
+    )
 
     # Resume from latest step checkpoint, or warm-start from --init-adapter-path
     start_step = 0
@@ -743,6 +761,8 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
 
     warmup_steps = min(50, max(1, max_steps // 10))
     loss_history: List[float] = []
+    step_times_s: List[float] = []
+    total_train_tokens = 0
     depth_counts = {1: 0, 2: 0, 3: 0}
     checkpoints_written: List[str] = []
     adapter_id = f"ds41-{run_name}"
@@ -750,6 +770,7 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
     try:
         controller.train()
         for step in range(start_step, max_steps):
+            step_t0 = time.perf_counter()
             lr_now = cosine_lr_schedule(step, max_steps, lr, warmup_steps=warmup_steps, min_lr_ratio=0.1)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr_now
@@ -757,6 +778,8 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
             optimizer.zero_grad(set_to_none=True)
             step_loss_val = 0.0
             valid_micros = 0
+            step_tokens = 0
+            step_depths: List[int] = []
 
             for _micro in range(grad_accum):
                 depth = sample_randomized_depth(py_rng, depth_probs=depth_probs)
@@ -766,6 +789,7 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                 # T=1 is bit-exact stock fallback -> skip gradient accumulation on loop adapters
                 if depth == 1:
                     continue
+                step_depths.append(depth)
 
                 seq_l20 = sample["l20"]
                 seq_ids = sample["ids"]
@@ -823,20 +847,37 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                     )
                 anchor_h = anchor_h.detach()
                 anchor_pre = anchor_pre.detach()
-                h = anchor_h.clone().requires_grad_(True)
 
-                # Pass 0 through L24..L35 (enters with anchor_pre)
+                # Pass 0 through L24..L35 (enters with anchor_pre).
+                # For Tier 1 (is_tier2=False), Pass 0 runs with core=False and zero trainable params,
+                # so running under torch.no_grad() skips 12 layers of frozen recompute + backward
+                # with bit-exact gradients for EntryGate, Pass-1 Core LoRA, and Coda LoRA.
                 controller.set_mode(core=is_tier2, coda=False, pass_idx=0)
-                h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
-                    h,
-                    anchor_pre,
-                    skv_a,
-                    ik_a,
-                    sel_a,
-                    cand_a,
-                    DS41_ARCH.loop_core_start,
-                    min(DS41_ARCH.loop_core_end, consumer_end),
-                )
+                if is_tier2:
+                    h = anchor_h.clone().requires_grad_(True)
+                    h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
+                        h,
+                        anchor_pre,
+                        skv_a,
+                        ik_a,
+                        sel_a,
+                        cand_a,
+                        DS41_ARCH.loop_core_start,
+                        min(DS41_ARCH.loop_core_end, consumer_end),
+                    )
+                else:
+                    with torch.no_grad():
+                        h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
+                            anchor_h,
+                            anchor_pre,
+                            skv_a,
+                            ik_a,
+                            sel_a,
+                            cand_a,
+                            DS41_ARCH.loop_core_start,
+                            min(DS41_ARCH.loop_core_end, consumer_end),
+                        )
+                    h = h.detach().requires_grad_(True)
                 h_prev = h
 
                 # Passes 1..T-1 through EntryGate + Core LoRA (+ MoE router in Tier 2)
@@ -891,12 +932,28 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                 micro_loss = (d_w * ce_loss + router_aux_w * aux_loss) / float(grad_accum)
                 micro_loss.backward()
                 step_loss_val += float(ce_loss.detach().item())
+                step_tokens += seq_len
                 valid_micros += 1
 
             if valid_micros > 0:
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 optimizer.step()
                 loss_history.append(step_loss_val / float(valid_micros))
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            step_s = max(1e-6, time.perf_counter() - step_t0)
+            step_times_s.append(step_s)
+            total_train_tokens += step_tokens
+            tok_s = step_tokens / step_s if step_tokens > 0 else 0.0
+            dom_depth = max(set(step_depths), key=step_depths.count) if step_depths else 1
+            step_loss_str = f"{step_loss_val / float(valid_micros):.4f}" if valid_micros > 0 else "skip(T=1)"
+            print(
+                f"[sft] step={step + 1}/{max_steps} depth={dom_depth} loss={step_loss_str} "
+                f"lr={lr_now:.2e} step_s={step_s:.2f}s tok_s={tok_s:.1f} tokens={step_tokens} "
+                f"micros={valid_micros}/{grad_accum}",
+                flush=True,
+            )
 
             if checkpoint_every > 0 and ((step + 1) % checkpoint_every == 0):
                 step_dir = run_dir / f"step_{step + 1:06d}"
@@ -918,6 +975,7 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                 )
                 checkpoints_volume.commit()
                 checkpoints_written.append(str(step_dir))
+                print(f"[sft] checkpoint saved step={step + 1} path={step_dir}", flush=True)
 
         # Final canonical vllm_loop + flare/packager adapter export
         export_report = controller.export_checkpoint(
@@ -932,6 +990,9 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                 "final_loss": round(loss_history[-1], 6) if loss_history else None,
             },
         )
+        total_step_time = sum(step_times_s)
+        avg_step_s = (total_step_time / len(step_times_s)) if step_times_s else 0.0
+        avg_tok_s = (total_train_tokens / total_step_time) if total_step_time > 0 else 0.0
         metrics: Dict[str, Any] = {
             "status": "ok",
             "tier": tier,
@@ -940,6 +1001,11 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
             "adapter_dir": str(final_adapter_dir),
             "steps_completed": max_steps,
             "resumed_from_step": start_step,
+            "grad_accum_steps": grad_accum,
+            "triton_mxfp4": triton_active,
+            "avg_step_s": round(avg_step_s, 3),
+            "avg_tok_s": round(avg_tok_s, 1),
+            "total_train_tokens": total_train_tokens,
             "trainable_params": trainable_count,
             "trainable_params_m": round(trainable_count / 1e6, 2),
             "initial_loss": round(loss_history[0], 6) if loss_history else None,
@@ -1013,6 +1079,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--checkpoint-every", type=int, default=None)
     parser.add_argument("--seq-len", type=int, default=None)
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=None,
+        help="Gradient accumulation micro-steps per optimizer step (default: 4 for Tier 1, 8 for Tier 2).",
+    )
     parser.add_argument("--lora-rank", type=int, default=None)
     parser.add_argument("--router-lora-rank", type=int, default=None)
     parser.add_argument("--replay-ratio", type=float, default=0.15)
@@ -1037,6 +1109,7 @@ def _build_sft_config_from_args(args: argparse.Namespace) -> SFTTrainConfig:
     max_steps = args.max_steps if args.max_steps is not None else (400 if is_t1 else 3500)
     checkpoint_every = args.checkpoint_every if args.checkpoint_every is not None else (100 if is_t1 else 250)
     seq_len = args.seq_len if args.seq_len is not None else (4096 if is_t1 else 8192)
+    grad_accum_steps = args.grad_accum if args.grad_accum is not None else (4 if is_t1 else 8)
     lora_rank = args.lora_rank if args.lora_rank is not None else (16 if is_t1 else 96)
     router_lora_rank = args.router_lora_rank if args.router_lora_rank is not None else (0 if is_t1 else 48)
     depth_probs = (0.15, 0.85, 0.0) if is_t1 else (0.15, 0.50, 0.35)
@@ -1048,6 +1121,7 @@ def _build_sft_config_from_args(args: argparse.Namespace) -> SFTTrainConfig:
         max_steps=max_steps,
         checkpoint_every=checkpoint_every,
         seq_len=seq_len,
+        grad_accum_steps=grad_accum_steps,
         lora_rank=lora_rank,
         router_lora_rank=router_lora_rank,
         replay_ratio=args.replay_ratio,
@@ -1129,6 +1203,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
             f"(r={cfg.lora_rank}, router_r={cfg.router_lora_rank}, {param_info['percent_of_base_552b']}% of 552B)"
         )
         print(f"  Export Adapter Dir: {export_adapter_path} (vllm_loop + flare/packager compatible)")
+        print(f"  Batch / GradAccum : micro_batch={cfg.micro_batch_size}, grad_accum={cfg.grad_accum_steps}, seq_len={cfg.seq_len}")
         print(f"  Randomized Depth  : probs={cfg.depth_probs}, weights={cfg.depth_loss_weights}")
         print(f"  Mixed Replay Floor: {cfg.replay_ratio:.0%} (>=15% enforced)")
         print(f"  Tier 2 Gate Flag  : --tier2-approved={args.tier2_approved}")
@@ -1164,6 +1239,7 @@ def modal_entrypoint(
     max_steps: int = 0,
     checkpoint_every: int = 0,
     seq_len: int = 0,
+    grad_accum: int = 0,
     lora_rank: int = 0,
     router_lora_rank: int = -1,
     replay_ratio: float = 0.15,
@@ -1196,6 +1272,8 @@ def modal_entrypoint(
         argv.extend(["--checkpoint-every", str(checkpoint_every)])
     if seq_len > 0:
         argv.extend(["--seq-len", str(seq_len)])
+    if grad_accum > 0:
+        argv.extend(["--grad-accum", str(grad_accum)])
     if lora_rank > 0:
         argv.extend(["--lora-rank", str(lora_rank)])
     if router_lora_rank >= 0:

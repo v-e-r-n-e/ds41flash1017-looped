@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -841,14 +842,605 @@ def rope_freqs_f64(
 
 
 # ---------------------------------------------------------------------------
-# 6. Native PyTorch DeepSeek-V4.1 Modules (Lazy Torch Imports)
+# 6. Native PyTorch DeepSeek-V4.1 Modules & Fused Triton Kernels (Lazy Imports)
 # ---------------------------------------------------------------------------
+_TRITON_OPS_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _get_triton_ops() -> Optional[Dict[str, Any]]:
+    """Lazily compile & cache fused Triton kernels for MXFP4 MoE and 4-stream Sinkhorn.
+
+    Returns ``None`` if ``triton`` is unavailable, CUDA is unavailable, or
+    ``DS41_DISABLE_TRITON=1`` is set — callers automatically fall back to exact PyTorch.
+    """
+    global _TRITON_OPS_CACHE
+    if os.environ.get("DS41_DISABLE_TRITON", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if _TRITON_OPS_CACHE is not None:
+        return _TRITON_OPS_CACHE or None
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+
+        if not torch.cuda.is_available():
+            _TRITON_OPS_CACHE = {}
+            return None
+    except Exception:
+        _TRITON_OPS_CACHE = {}
+        return None
+
+    @triton.jit
+    def _mxfp4_grouped_mm_nt_kernel(
+        a_ptr,
+        wq_ptr,
+        ws_ptr,
+        y_ptr,
+        tile_expert_ptr,
+        tile_m_start_ptr,
+        tile_m_end_ptr,
+        E,
+        N,
+        K,
+        K_HALF,
+        K_SCALES,
+        stride_am,
+        stride_ak,
+        stride_wqe,
+        stride_wqn,
+        stride_wqk,
+        stride_wse,
+        stride_wsn,
+        stride_wsk,
+        stride_ym,
+        stride_yn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_KB: tl.constexpr,
+        COMPUTE_DTYPE: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+
+        e = tl.load(tile_expert_ptr + pid_m)
+        if e >= E:
+            return
+        m_start = tl.load(tile_m_start_ptr + pid_m)
+        m_end = tl.load(tile_m_end_ptr + pid_m)
+
+        offs_m = m_start + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_kb = tl.arange(0, BLOCK_KB)
+        mask_m = offs_m < m_end
+        mask_n = offs_n < N
+
+        e_i64 = e.to(tl.int64)
+        wq_e_ptr = wq_ptr + e_i64 * stride_wqe
+        ws_e_ptr = ws_ptr + e_i64 * stride_wse
+        offs_m_i64 = offs_m.to(tl.int64)
+        offs_n_i64 = offs_n.to(tl.int64)
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        for kb0 in range(0, K_HALF, BLOCK_KB):
+            kb = kb0 + offs_kb
+            mask_kb = kb < K_HALF
+            k_even = (kb * 2).to(tl.int64)
+            k_odd = k_even + 1
+            mask_ke = k_even < K
+            mask_ko = k_odd < K
+
+            a_even = tl.load(
+                a_ptr + offs_m_i64[:, None] * stride_am + k_even[None, :] * stride_ak,
+                mask=mask_m[:, None] & mask_ke[None, :],
+                other=0.0,
+            )
+            a_odd = tl.load(
+                a_ptr + offs_m_i64[:, None] * stride_am + k_odd[None, :] * stride_ak,
+                mask=mask_m[:, None] & mask_ko[None, :],
+                other=0.0,
+            )
+
+            wq = tl.load(
+                wq_e_ptr + offs_n_i64[:, None] * stride_wqn + kb[None, :].to(tl.int64) * stride_wqk,
+                mask=mask_n[:, None] & mask_kb[None, :],
+                other=0,
+            ).to(tl.int32)
+            ks = kb >> 4
+            ws = tl.load(
+                ws_e_ptr + offs_n_i64[:, None] * stride_wsn + ks[None, :].to(tl.int64) * stride_wsk,
+                mask=mask_n[:, None] & (ks[None, :] < K_SCALES),
+                other=255,
+            ).to(tl.int32)
+
+            s_bits = tl.where(ws == 255, 0, tl.where(ws == 0, 0x00400000, ws << 23))
+            scale = s_bits.to(tl.float32, bitcast=True)
+
+            n_lo = wq & 15
+            m_lo = n_lo & 7
+            b_lo = tl.where(
+                m_lo > 1,
+                (((m_lo >> 1) + 126) << 23) | ((m_lo & 1) << 22),
+                tl.where(m_lo == 1, 0x3F000000, 0),
+            )
+            v_lo = b_lo.to(tl.float32, bitcast=True)
+            v_lo = tl.where((n_lo & 8) != 0, -v_lo, v_lo) * scale
+
+            n_hi = (wq >> 4) & 15
+            m_hi = n_hi & 7
+            b_hi = tl.where(
+                m_hi > 1,
+                (((m_hi >> 1) + 126) << 23) | ((m_hi & 1) << 22),
+                tl.where(m_hi == 1, 0x3F000000, 0),
+            )
+            v_hi = b_hi.to(tl.float32, bitcast=True)
+            v_hi = tl.where((n_hi & 8) != 0, -v_hi, v_hi) * scale
+
+            if COMPUTE_DTYPE == 1:
+                acc = tl.dot(a_even.to(tl.bfloat16), tl.trans(v_lo.to(tl.bfloat16)), acc)
+                acc = tl.dot(a_odd.to(tl.bfloat16), tl.trans(v_hi.to(tl.bfloat16)), acc)
+            elif COMPUTE_DTYPE == 2:
+                acc = tl.dot(a_even.to(tl.float16), tl.trans(v_lo.to(tl.float16)), acc)
+                acc = tl.dot(a_odd.to(tl.float16), tl.trans(v_hi.to(tl.float16)), acc)
+            else:
+                acc = tl.dot(a_even.to(tl.float32), tl.trans(v_lo), acc, input_precision="ieee")
+                acc = tl.dot(a_odd.to(tl.float32), tl.trans(v_hi), acc, input_precision="ieee")
+
+        tl.store(
+            y_ptr + offs_m_i64[:, None] * stride_ym + offs_n_i64[None, :] * stride_yn,
+            acc,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+
+    @triton.jit
+    def _mxfp4_grouped_mm_nn_kernel(
+        dy_ptr,
+        wq_ptr,
+        ws_ptr,
+        da_ptr,
+        tile_expert_ptr,
+        tile_m_start_ptr,
+        tile_m_end_ptr,
+        E,
+        N,
+        K,
+        K_HALF,
+        K_SCALES,
+        stride_dym,
+        stride_dyn,
+        stride_wqe,
+        stride_wqn,
+        stride_wqk,
+        stride_wse,
+        stride_wsn,
+        stride_wsk,
+        stride_dam,
+        stride_dak,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N_RED: tl.constexpr,
+        BLOCK_KB: tl.constexpr,
+        COMPUTE_DTYPE: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_kb = tl.program_id(1)
+
+        e = tl.load(tile_expert_ptr + pid_m)
+        if e >= E:
+            return
+        m_start = tl.load(tile_m_start_ptr + pid_m)
+        m_end = tl.load(tile_m_end_ptr + pid_m)
+
+        offs_m = m_start + tl.arange(0, BLOCK_M)
+        offs_kb = pid_kb * BLOCK_KB + tl.arange(0, BLOCK_KB)
+        offs_n_base = tl.arange(0, BLOCK_N_RED)
+        mask_m = offs_m < m_end
+        mask_kb = offs_kb < K_HALF
+        ks = offs_kb >> 4
+        mask_ks = ks < K_SCALES
+
+        e_i64 = e.to(tl.int64)
+        wq_e_ptr = wq_ptr + e_i64 * stride_wqe
+        ws_e_ptr = ws_ptr + e_i64 * stride_wse
+        offs_m_i64 = offs_m.to(tl.int64)
+        offs_kb_i64 = offs_kb.to(tl.int64)
+        ks_i64 = ks.to(tl.int64)
+
+        acc_even = tl.zeros((BLOCK_M, BLOCK_KB), dtype=tl.float32)
+        acc_odd = tl.zeros((BLOCK_M, BLOCK_KB), dtype=tl.float32)
+
+        for n0 in range(0, N, BLOCK_N_RED):
+            offs_n = n0 + offs_n_base
+            mask_n = offs_n < N
+            offs_n_i64 = offs_n.to(tl.int64)
+
+            dy = tl.load(
+                dy_ptr + offs_m_i64[:, None] * stride_dym + offs_n_i64[None, :] * stride_dyn,
+                mask=mask_m[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+            wq = tl.load(
+                wq_e_ptr + offs_n_i64[:, None] * stride_wqn + offs_kb_i64[None, :] * stride_wqk,
+                mask=mask_n[:, None] & mask_kb[None, :],
+                other=0,
+            ).to(tl.int32)
+            ws = tl.load(
+                ws_e_ptr + offs_n_i64[:, None] * stride_wsn + ks_i64[None, :] * stride_wsk,
+                mask=mask_n[:, None] & mask_ks[None, :],
+                other=255,
+            ).to(tl.int32)
+
+            s_bits = tl.where(ws == 255, 0, tl.where(ws == 0, 0x00400000, ws << 23))
+            scale = s_bits.to(tl.float32, bitcast=True)
+
+            n_lo = wq & 15
+            m_lo = n_lo & 7
+            b_lo = tl.where(
+                m_lo > 1,
+                (((m_lo >> 1) + 126) << 23) | ((m_lo & 1) << 22),
+                tl.where(m_lo == 1, 0x3F000000, 0),
+            )
+            v_lo = b_lo.to(tl.float32, bitcast=True)
+            v_lo = tl.where((n_lo & 8) != 0, -v_lo, v_lo) * scale
+
+            n_hi = (wq >> 4) & 15
+            m_hi = n_hi & 7
+            b_hi = tl.where(
+                m_hi > 1,
+                (((m_hi >> 1) + 126) << 23) | ((m_hi & 1) << 22),
+                tl.where(m_hi == 1, 0x3F000000, 0),
+            )
+            v_hi = b_hi.to(tl.float32, bitcast=True)
+            v_hi = tl.where((n_hi & 8) != 0, -v_hi, v_hi) * scale
+
+            if COMPUTE_DTYPE == 1:
+                dy_c = dy.to(tl.bfloat16)
+                acc_even = tl.dot(dy_c, v_lo.to(tl.bfloat16), acc_even)
+                acc_odd = tl.dot(dy_c, v_hi.to(tl.bfloat16), acc_odd)
+            elif COMPUTE_DTYPE == 2:
+                dy_c = dy.to(tl.float16)
+                acc_even = tl.dot(dy_c, v_lo.to(tl.float16), acc_even)
+                acc_odd = tl.dot(dy_c, v_hi.to(tl.float16), acc_odd)
+            else:
+                dy_c = dy.to(tl.float32)
+                acc_even = tl.dot(dy_c, v_lo, acc_even, input_precision="ieee")
+                acc_odd = tl.dot(dy_c, v_hi, acc_odd, input_precision="ieee")
+
+        k_even = (offs_kb * 2).to(tl.int64)
+        k_odd = k_even + 1
+        tl.store(
+            da_ptr + offs_m_i64[:, None] * stride_dam + k_even[None, :] * stride_dak,
+            acc_even,
+            mask=mask_m[:, None] & (k_even[None, :] < K),
+        )
+        tl.store(
+            da_ptr + offs_m_i64[:, None] * stride_dam + k_odd[None, :] * stride_dak,
+            acc_odd,
+            mask=mask_m[:, None] & (k_odd[None, :] < K),
+        )
+
+    @triton.jit
+    def _sinkhorn4_fwd_kernel(
+        logits_ptr,
+        out_ptr,
+        b_all_ptr,
+        c_all_ptr,
+        r_all_ptr,
+        s_all_ptr,
+        N,
+        n_mat_stride,
+        n_vec_stride,
+        eps,
+        ITERS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SAVE_FOR_BWD: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_r = tl.arange(0, 4)
+        offs_c = tl.arange(0, 4)
+        idx3 = offs_n[:, None, None].to(tl.int64) * 16 + offs_r[None, :, None] * 4 + offs_c[None, None, :]
+        idx2 = offs_n[:, None].to(tl.int64) * 4 + offs_r[None, :]
+        mask3 = mask_n[:, None, None]
+        mask2 = mask_n[:, None]
+
+        x = tl.load(logits_ptr + idx3, mask=mask3, other=0.0).to(tl.float32)
+        x_max = tl.max(x, axis=2)
+        ex = tl.exp(x - x_max[:, :, None])
+        p0 = ex / tl.sum(ex, axis=2)[:, :, None]
+        if SAVE_FOR_BWD:
+            tl.store(b_all_ptr + idx3, p0, mask=mask3)
+
+        comb = p0 + eps
+        s0 = tl.sum(comb, axis=1) + eps
+        comb = comb / s0[:, None, :]
+        if SAVE_FOR_BWD:
+            tl.store(c_all_ptr + idx3, comb, mask=mask3)
+            tl.store(s_all_ptr + idx2, s0, mask=mask2)
+
+        for t in range(1, ITERS):
+            r_t = tl.sum(comb, axis=2) + eps
+            comb = comb / r_t[:, :, None]
+            if SAVE_FOR_BWD:
+                tl.store(b_all_ptr + t * n_mat_stride + idx3, comb, mask=mask3)
+                tl.store(r_all_ptr + t * n_vec_stride + idx2, r_t, mask=mask2)
+            s_t = tl.sum(comb, axis=1) + eps
+            comb = comb / s_t[:, None, :]
+            if SAVE_FOR_BWD:
+                tl.store(c_all_ptr + t * n_mat_stride + idx3, comb, mask=mask3)
+                tl.store(s_all_ptr + t * n_vec_stride + idx2, s_t, mask=mask2)
+
+        tl.store(out_ptr + idx3, comb, mask=mask3)
+
+    @triton.jit
+    def _sinkhorn4_bwd_kernel(
+        grad_out_ptr,
+        grad_logits_ptr,
+        b_all_ptr,
+        c_all_ptr,
+        r_all_ptr,
+        s_all_ptr,
+        N,
+        n_mat_stride,
+        n_vec_stride,
+        ITERS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_r = tl.arange(0, 4)
+        offs_c = tl.arange(0, 4)
+        idx3 = offs_n[:, None, None].to(tl.int64) * 16 + offs_r[None, :, None] * 4 + offs_c[None, None, :]
+        idx2 = offs_n[:, None].to(tl.int64) * 4 + offs_r[None, :]
+        mask3 = mask_n[:, None, None]
+        mask2 = mask_n[:, None]
+
+        g = tl.load(grad_out_ptr + idx3, mask=mask3, other=0.0).to(tl.float32)
+
+        for step_rev in range(0, ITERS - 1):
+            t = (ITERS - 1) - step_rev
+            c_t = tl.load(c_all_ptr + t * n_mat_stride + idx3, mask=mask3, other=0.0)
+            s_t = tl.load(s_all_ptr + t * n_vec_stride + idx2, mask=mask2, other=1.0)
+            g = (g - tl.sum(g * c_t, axis=1)[:, None, :]) / s_t[:, None, :]
+
+            b_t = tl.load(b_all_ptr + t * n_mat_stride + idx3, mask=mask3, other=0.0)
+            r_t = tl.load(r_all_ptr + t * n_vec_stride + idx2, mask=mask2, other=1.0)
+            g = (g - tl.sum(g * b_t, axis=2)[:, :, None]) / r_t[:, :, None]
+
+        c_0 = tl.load(c_all_ptr + idx3, mask=mask3, other=0.0)
+        s_0 = tl.load(s_all_ptr + idx2, mask=mask2, other=1.0)
+        g = (g - tl.sum(g * c_0, axis=1)[:, None, :]) / s_0[:, None, :]
+
+        p0 = tl.load(b_all_ptr + idx3, mask=mask3, other=0.0)
+        g_logits = p0 * (g - tl.sum(g * p0, axis=2)[:, :, None])
+        tl.store(grad_logits_ptr + idx3, g_logits, mask=mask3)
+
+    def _compute_dtype_code(dt: Any) -> int:
+        if dt == torch.bfloat16:
+            return 1
+        if dt == torch.float16:
+            return 2
+        return 0
+
+    def build_tile_schedule(
+        flat_e: torch.Tensor,
+        num_experts: int,
+        block_m: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Build zero-sync GPU tile schedule ``(order, tile_expert, tile_m_start, tile_m_end, max_tiles)``."""
+        m_total = int(flat_e.numel())
+        _, order = torch.sort(flat_e)
+        counts = torch.bincount(flat_e, minlength=num_experts)
+        offsets = torch.cumsum(counts, dim=0) - counts
+        tiles_per_e = (counts + block_m - 1) // block_m
+        tile_ends = torch.cumsum(tiles_per_e, dim=0)
+        tile_starts = tile_ends - tiles_per_e
+
+        max_tiles = (m_total // block_m) + num_experts
+        tile_ids = torch.arange(max_tiles, device=flat_e.device, dtype=torch.int64)
+        tile_expert = torch.searchsorted(tile_ends, tile_ids, right=True)
+        safe_e = tile_expert.clamp(max=num_experts - 1)
+        local_tile = tile_ids - tile_starts[safe_e]
+        m_start = offsets[safe_e] + local_tile * block_m
+        m_end = torch.minimum(m_start + block_m, offsets[safe_e] + counts[safe_e])
+        return order, tile_expert, m_start, m_end, max_tiles
+
+    def grouped_mm_nt(
+        a: torch.Tensor,
+        wq: torch.Tensor,
+        ws: torch.Tensor,
+        tile_expert: torch.Tensor,
+        tile_m_start: torch.Tensor,
+        tile_m_end: torch.Tensor,
+        max_tiles: int,
+        block_m: int,
+    ) -> torch.Tensor:
+        a_c = a.contiguous()
+        m_total, k_dim = int(a_c.shape[0]), int(a_c.shape[1])
+        num_experts, n_dim, k_half = int(wq.shape[0]), int(wq.shape[1]), int(wq.shape[2])
+        k_scales = int(ws.shape[2])
+        y = torch.empty((m_total, n_dim), device=a_c.device, dtype=torch.float32)
+        block_n = 64
+        block_kb = 32
+        grid = (max_tiles, triton.cdiv(n_dim, block_n))
+        _mxfp4_grouped_mm_nt_kernel[grid](
+            a_c,
+            wq,
+            ws,
+            y,
+            tile_expert,
+            tile_m_start,
+            tile_m_end,
+            num_experts,
+            n_dim,
+            k_dim,
+            k_half,
+            k_scales,
+            a_c.stride(0),
+            a_c.stride(1),
+            wq.stride(0),
+            wq.stride(1),
+            wq.stride(2),
+            ws.stride(0),
+            ws.stride(1),
+            ws.stride(2),
+            y.stride(0),
+            y.stride(1),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_KB=block_kb,
+            COMPUTE_DTYPE=_compute_dtype_code(a_c.dtype),
+            num_warps=4,
+            num_stages=3,
+        )
+        return y
+
+    def grouped_mm_nn(
+        dy: torch.Tensor,
+        wq: torch.Tensor,
+        ws: torch.Tensor,
+        tile_expert: torch.Tensor,
+        tile_m_start: torch.Tensor,
+        tile_m_end: torch.Tensor,
+        max_tiles: int,
+        block_m: int,
+    ) -> torch.Tensor:
+        dy_c = dy.contiguous()
+        m_total, n_dim = int(dy_c.shape[0]), int(dy_c.shape[1])
+        num_experts, _, k_half = int(wq.shape[0]), int(wq.shape[1]), int(wq.shape[2])
+        k_dim = k_half * 2
+        k_scales = int(ws.shape[2])
+        da = torch.empty((m_total, k_dim), device=dy_c.device, dtype=torch.float32)
+        block_n_red = 64
+        block_kb = 32
+        grid = (max_tiles, triton.cdiv(k_half, block_kb))
+        _mxfp4_grouped_mm_nn_kernel[grid](
+            dy_c,
+            wq,
+            ws,
+            da,
+            tile_expert,
+            tile_m_start,
+            tile_m_end,
+            num_experts,
+            n_dim,
+            k_dim,
+            k_half,
+            k_scales,
+            dy_c.stride(0),
+            dy_c.stride(1),
+            wq.stride(0),
+            wq.stride(1),
+            wq.stride(2),
+            ws.stride(0),
+            ws.stride(1),
+            ws.stride(2),
+            da.stride(0),
+            da.stride(1),
+            BLOCK_M=block_m,
+            BLOCK_N_RED=block_n_red,
+            BLOCK_KB=block_kb,
+            COMPUTE_DTYPE=_compute_dtype_code(dy_c.dtype),
+            num_warps=4,
+            num_stages=3,
+        )
+        return da
+
+    class _TritonSinkhorn4Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, logits: torch.Tensor, iters: int, eps: float) -> torch.Tensor:
+            orig_shape = logits.shape
+            x_flat = logits.float().reshape(-1, 4, 4).contiguous()
+            n_items = int(x_flat.shape[0])
+            ctx.iters = int(iters)
+            ctx.orig_shape = orig_shape
+            ctx.n_items = n_items
+            if n_items == 0:
+                return x_flat.reshape(orig_shape)
+            out = torch.empty_like(x_flat)
+            need_bwd = bool(torch.is_grad_enabled() and logits.requires_grad)
+            if need_bwd:
+                b_all = torch.empty((iters, n_items, 4, 4), device=x_flat.device, dtype=torch.float32)
+                c_all = torch.empty((iters, n_items, 4, 4), device=x_flat.device, dtype=torch.float32)
+                r_all = torch.empty((iters, n_items, 4), device=x_flat.device, dtype=torch.float32)
+                s_all = torch.empty((iters, n_items, 4), device=x_flat.device, dtype=torch.float32)
+            else:
+                b_all = c_all = r_all = s_all = out  # unused placeholder pointer
+
+            block_n = 32
+            grid = (triton.cdiv(n_items, block_n),)
+            _sinkhorn4_fwd_kernel[grid](
+                x_flat,
+                out,
+                b_all,
+                c_all,
+                r_all,
+                s_all,
+                n_items,
+                n_items * 16,
+                n_items * 4,
+                float(eps),
+                ITERS=int(iters),
+                BLOCK_N=block_n,
+                SAVE_FOR_BWD=need_bwd,
+                num_warps=4,
+            )
+            if need_bwd:
+                ctx.save_for_backward(b_all, c_all, r_all, s_all)
+            return out.reshape(orig_shape)
+
+        @staticmethod
+        def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, None, None]:
+            if ctx.n_items == 0:
+                return torch.zeros(ctx.orig_shape, device=grad_out.device, dtype=torch.float32), None, None
+            b_all, c_all, r_all, s_all = ctx.saved_tensors
+            g_flat = grad_out.float().reshape(-1, 4, 4).contiguous()
+            n_items = int(g_flat.shape[0])
+            grad_logits = torch.empty_like(g_flat)
+            block_n = 32
+            grid = (triton.cdiv(n_items, block_n),)
+            _sinkhorn4_bwd_kernel[grid](
+                g_flat,
+                grad_logits,
+                b_all,
+                c_all,
+                r_all,
+                s_all,
+                n_items,
+                n_items * 16,
+                n_items * 4,
+                ITERS=ctx.iters,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+            return grad_logits.reshape(ctx.orig_shape), None, None
+
+    _TRITON_OPS_CACHE = {
+        "build_tile_schedule": build_tile_schedule,
+        "grouped_mm_nt": grouped_mm_nt,
+        "grouped_mm_nn": grouped_mm_nn,
+        "sinkhorn4_fn": _TritonSinkhorn4Fn,
+    }
+    return _TRITON_OPS_CACHE
+
+
+def is_triton_mxfp4_available() -> bool:
+    """Return True if fused Triton MXFP4 MoE & Sinkhorn kernels are active on this device."""
+    return _get_triton_ops() is not None
+
+
 def dsv41_rms_norm_torch(x: Any, weight: Any, eps: float = 1e-20) -> Any:
     """Exact DeepSeek-V4.1 RMSNorm: FP32 inside, cast back to ``x.dtype``."""
     import torch
+    import torch.nn.functional as F
 
+    w = weight if (weight.device == x.device and weight.dtype == torch.float32) else weight.to(
+        device=x.device, dtype=torch.float32
+    )
+    if hasattr(F, "rms_norm"):
+        return F.rms_norm(x.float(), (int(x.shape[-1]),), w, eps).to(dtype=x.dtype)
     f = x.float()
-    w = weight.to(device=x.device, dtype=torch.float32)
     return (f * torch.rsqrt((f * f).mean(dim=-1, keepdim=True) + eps) * w).to(dtype=x.dtype)
 
 
@@ -867,8 +1459,17 @@ def dsv41_hc_post_torch(value: Any, residual: Any, post: Any, comb: Any) -> Any:
 
 
 def dsv41_sinkhorn_torch(logits: Any, *, iters: int = 20, eps: float = 1e-6) -> Any:
-    """Exact 20-iteration Sinkhorn-Knopp doubly stochastic matrix normalization."""
+    """Exact 20-iteration Sinkhorn-Knopp doubly stochastic matrix normalization.
+
+    Dispatches to a single fused Triton forward/backward kernel when ``hc == 4`` on CUDA
+    (turning ~80 kernel launches into 1), falling back to exact PyTorch otherwise.
+    """
     import torch
+
+    if logits.is_cuda and logits.ndim >= 2 and logits.shape[-1] == 4 and logits.shape[-2] == 4 and iters >= 1:
+        triton_ops = _get_triton_ops()
+        if triton_ops is not None:
+            return triton_ops["sinkhorn4_fn"].apply(logits, int(iters), float(eps))
 
     comb = torch.softmax(logits.float(), dim=-1) + eps
     comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
@@ -968,7 +1569,16 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
     import torch.nn.functional as F
 
     class _MXFP4MoEFn(torch.autograd.Function):
-        """Exact on-the-fly MXFP4 384-expert MoE forward + analytical (dx, dw) backward."""
+        """Fused Triton MXFP4 384-expert MoE forward + analytical (dx, dw) backward.
+
+        Uses zero-sync GPU tile scheduling + fused on-the-fly MXFP4 dequant+Tensor-Core
+        grouped GEMMs (NT forward, NN backward) when CUDA + Triton are available, saving
+        ``(g_raw, u_raw)`` under bounded memory to skip 40% of backward GEMMs. Falls back
+        automatically to exact vectorized PyTorch on CPU or when ``DS41_DISABLE_TRITON=1``.
+        """
+
+        # Cap saved FP32 (g_raw, u_raw) at ~512 MB (covers S <= 4600; only 1 layer live under grad_ckpt)
+        _SAVE_GU_MAX_ELEMS = 64_000_000
 
         @staticmethod
         def forward(
@@ -984,25 +1594,110 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
             w2_s: torch.Tensor,       # [E, H, I//32] uint8
             swiglu_limit: float,
         ) -> torch.Tensor:
-            ctx.swiglu_limit = float(swiglu_limit)
+            n_tok, h_dim = int(x.shape[0]), int(x.shape[1])
+            k_top = int(indices.shape[1])
+            num_experts = int(w1_q.shape[0])
+            inter_dim = int(w1_q.shape[1])
+            limit = float(swiglu_limit)
+            ctx.swiglu_limit = limit
+            ctx.k_top = k_top
+            ctx.n_tok = n_tok
+            ctx.h_dim = h_dim
+
+            if n_tok == 0:
+                ctx.use_triton = False
+                ctx.has_saved_gu = False
+                ctx.save_for_backward(x, indices, weights, w1_q, w1_s, w3_q, w3_s, w2_q, w2_s)
+                return torch.zeros((0, h_dim), device=x.device, dtype=torch.float32)
+
+            triton_ops = _get_triton_ops() if x.is_cuda else None
+            if triton_ops is not None and (h_dim % 2 == 0) and (inter_dim % 2 == 0):
+                flat_e = indices.reshape(-1)
+                m_total = int(flat_e.numel())
+                block_m = 64 if m_total > (num_experts * 32) else 32
+                order, tile_expert, tile_m_start, tile_m_end, max_tiles = triton_ops["build_tile_schedule"](
+                    flat_e, num_experts, block_m
+                )
+                tok_of = order // k_top
+                slot_of = order % k_top
+
+                x_sorted = x.index_select(0, tok_of)
+                w_sorted = weights.reshape(-1).index_select(0, order).unsqueeze(-1)  # [M_total, 1] fp32
+
+                g_raw = triton_ops["grouped_mm_nt"](
+                    x_sorted, w1_q, w1_s, tile_expert, tile_m_start, tile_m_end, max_tiles, block_m
+                )
+                u_raw = triton_ops["grouped_mm_nt"](
+                    x_sorted, w3_q, w3_s, tile_expert, tile_m_start, tile_m_end, max_tiles, block_m
+                )
+                if limit > 0.0:
+                    g = torch.clamp(g_raw, max=limit)
+                    u = torch.clamp(u_raw, min=-limit, max=limit)
+                else:
+                    g, u = g_raw, u_raw
+                hid = (F.silu(g) * u * w_sorted).to(dtype=x.dtype)
+                y_sorted = triton_ops["grouped_mm_nt"](
+                    hid, w2_q, w2_s, tile_expert, tile_m_start, tile_m_end, max_tiles, block_m
+                )
+                out_f32 = torch.zeros((n_tok, h_dim), device=x.device, dtype=torch.float32)
+                out_f32.index_add_(0, tok_of, y_sorted)
+
+                ctx.use_triton = True
+                ctx.block_m = block_m
+                ctx.max_tiles = max_tiles
+                need_grad = bool(torch.is_grad_enabled() and (x.requires_grad or weights.requires_grad))
+                save_gu = need_grad and (m_total * inter_dim <= _MXFP4MoEFn._SAVE_GU_MAX_ELEMS)
+                ctx.has_saved_gu = save_gu
+                if save_gu:
+                    ctx.save_for_backward(
+                        x,
+                        weights,
+                        w1_q,
+                        w1_s,
+                        w3_q,
+                        w3_s,
+                        w2_q,
+                        w2_s,
+                        order,
+                        tok_of,
+                        tile_expert,
+                        tile_m_start,
+                        tile_m_end,
+                        g_raw,
+                        u_raw,
+                    )
+                else:
+                    ctx.save_for_backward(
+                        x,
+                        weights,
+                        w1_q,
+                        w1_s,
+                        w3_q,
+                        w3_s,
+                        w2_q,
+                        w2_s,
+                        order,
+                        tok_of,
+                        tile_expert,
+                        tile_m_start,
+                        tile_m_end,
+                    )
+                return out_f32
+
+            # Exact PyTorch fallback (CPU or DS41_DISABLE_TRITON=1)
+            ctx.use_triton = False
+            ctx.has_saved_gu = False
             ctx.save_for_backward(x, indices, weights, w1_q, w1_s, w3_q, w3_s, w2_q, w2_s)
 
-            n_tok, h_dim = x.shape
-            k_top = indices.shape[1]
             out_f32 = torch.zeros((n_tok, h_dim), device=x.device, dtype=torch.float32)
             flat_e = indices.reshape(-1)
-            order = torch.argsort(flat_e)
-            sorted_e = flat_e[order]
+            sorted_e, order = torch.sort(flat_e)
             tok_of = order // k_top
             slot_of = order % k_top
 
             uniq_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
-            uniq_list = uniq_e.tolist()
-            count_list = counts.tolist()
             pos = 0
-            limit = float(swiglu_limit)
-
-            for e_id, cnt in zip(uniq_list, count_list):
+            for e_id, cnt in zip(uniq_e.tolist(), counts.tolist()):
                 end = pos + cnt
                 t_idx = tok_of[pos:end]
                 s_idx = slot_of[pos:end]
@@ -1027,26 +1722,137 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
 
         @staticmethod
         def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
-            x, indices, weights, w1_q, w1_s, w3_q, w3_s, w2_q, w2_s = ctx.saved_tensors
             limit = ctx.swiglu_limit
-            n_tok, h_dim = x.shape
-            k_top = indices.shape[1]
+            n_tok = ctx.n_tok
+            h_dim = ctx.h_dim
+            k_top = ctx.k_top
 
+            if n_tok == 0:
+                x_empty = ctx.saved_tensors[0]
+                w_empty = ctx.saved_tensors[2] if not ctx.use_triton else ctx.saved_tensors[1]
+                return (
+                    torch.zeros_like(x_empty),
+                    None,
+                    torch.zeros_like(w_empty, dtype=torch.float32),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+
+            if ctx.use_triton:
+                triton_ops = _get_triton_ops()
+                assert triton_ops is not None
+                if ctx.has_saved_gu:
+                    (
+                        x,
+                        weights,
+                        w1_q,
+                        w1_s,
+                        w3_q,
+                        w3_s,
+                        w2_q,
+                        w2_s,
+                        order,
+                        tok_of,
+                        tile_expert,
+                        tile_m_start,
+                        tile_m_end,
+                        g_raw,
+                        u_raw,
+                    ) = ctx.saved_tensors
+                else:
+                    (
+                        x,
+                        weights,
+                        w1_q,
+                        w1_s,
+                        w3_q,
+                        w3_s,
+                        w2_q,
+                        w2_s,
+                        order,
+                        tok_of,
+                        tile_expert,
+                        tile_m_start,
+                        tile_m_end,
+                    ) = ctx.saved_tensors
+                    x_sorted = x.index_select(0, tok_of)
+                    g_raw = triton_ops["grouped_mm_nt"](
+                        x_sorted, w1_q, w1_s, tile_expert, tile_m_start, tile_m_end, ctx.max_tiles, ctx.block_m
+                    )
+                    u_raw = triton_ops["grouped_mm_nt"](
+                        x_sorted, w3_q, w3_s, tile_expert, tile_m_start, tile_m_end, ctx.max_tiles, ctx.block_m
+                    )
+
+                w_sorted = weights.reshape(-1).index_select(0, order).unsqueeze(-1)  # [M_total, 1] fp32
+                dy_sorted = grad_out.index_select(0, tok_of).to(dtype=x.dtype)
+
+                if limit > 0.0:
+                    g = torch.clamp(g_raw, max=limit)
+                    u = torch.clamp(u_raw, min=-limit, max=limit)
+                else:
+                    g, u = g_raw, u_raw
+                sig = torch.sigmoid(g)
+                silu_g = g * sig
+                h_pre = silu_g * u  # [M_total, I]
+
+                dh = triton_ops["grouped_mm_nn"](
+                    dy_sorted, w2_q, w2_s, tile_expert, tile_m_start, tile_m_end, ctx.max_tiles, ctx.block_m
+                )
+                dw_sorted = (dh * h_pre).sum(dim=-1)  # [M_total]
+                grad_w_flat = torch.empty((n_tok * k_top,), device=x.device, dtype=torch.float32)
+                grad_w_flat.scatter_(0, order, dw_sorted)
+                grad_w = grad_w_flat.view(n_tok, k_top)
+
+                dh_pre = dh * w_sorted
+                du = dh_pre * silu_g
+                if limit > 0.0:
+                    du = du * ((u_raw >= -limit) & (u_raw <= limit)).float()
+                dg = (dh_pre * u) * (sig * (1.0 + g * (1.0 - sig)))
+                if limit > 0.0:
+                    dg = dg * (g_raw <= limit).float()
+
+                dx1 = triton_ops["grouped_mm_nn"](
+                    dg.to(dtype=x.dtype),
+                    w1_q,
+                    w1_s,
+                    tile_expert,
+                    tile_m_start,
+                    tile_m_end,
+                    ctx.max_tiles,
+                    ctx.block_m,
+                )
+                dx3 = triton_ops["grouped_mm_nn"](
+                    du.to(dtype=x.dtype),
+                    w3_q,
+                    w3_s,
+                    tile_expert,
+                    tile_m_start,
+                    tile_m_end,
+                    ctx.max_tiles,
+                    ctx.block_m,
+                )
+                grad_x = torch.zeros((n_tok, h_dim), device=x.device, dtype=torch.float32)
+                grad_x.index_add_(0, tok_of, dx1 + dx3)
+                return grad_x.to(dtype=x.dtype), None, grad_w, None, None, None, None, None, None, None
+
+            # Exact PyTorch fallback backward
+            x, indices, weights, w1_q, w1_s, w3_q, w3_s, w2_q, w2_s = ctx.saved_tensors
             grad_x = torch.zeros((n_tok, h_dim), device=x.device, dtype=torch.float32)
             grad_w = torch.zeros_like(weights, dtype=torch.float32)
 
             flat_e = indices.reshape(-1)
-            order = torch.argsort(flat_e)
-            sorted_e = flat_e[order]
+            sorted_e, order = torch.sort(flat_e)
             tok_of = order // k_top
             slot_of = order % k_top
 
             uniq_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
-            uniq_list = uniq_e.tolist()
-            count_list = counts.tolist()
             pos = 0
-
-            for e_id, cnt in zip(uniq_list, count_list):
+            for e_id, cnt in zip(uniq_e.tolist(), counts.tolist()):
                 end = pos + cnt
                 t_idx = tok_of[pos:end]
                 s_idx = slot_of[pos:end]
@@ -1345,6 +2151,32 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
         lin.weight.requires_grad_(False)
         return lin
 
+    def _rope_cos_sin_torch(
+        positions: torch.Tensor,
+        freqs_f32: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Precompute ``(cos, sin)`` tables of shape ``[S, d/2]`` in FP32 once per layer."""
+        angles = positions.float().unsqueeze(-1) * freqs_f32.unsqueeze(0)
+        return torch.cos(angles), torch.sin(angles)
+
+    def _rope_apply_cos_sin_torch(
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        rope_dim: int,
+        inverse: bool = False,
+    ) -> torch.Tensor:
+        """Apply GPT-J interleaved pair RoPE using cached ``(cos, sin)``."""
+        view_shape = (1, cos.shape[0]) + (1,) * (x.ndim - 3) + (rope_dim // 2,)
+        c_v = cos.view(view_shape)
+        s_v = (-sin if inverse else sin).view(view_shape)
+        tail = x[..., -rope_dim:].float()
+        a = tail[..., ::2]
+        b = tail[..., 1::2]
+        rot = torch.stack((a * c_v - b * s_v, a * s_v + b * c_v), dim=-1).reshape_as(tail)
+        return torch.cat((x[..., :-rope_dim], rot.to(dtype=x.dtype)), dim=-1)
+
     def _rope_torch(
         x: torch.Tensor,
         positions: torch.Tensor,
@@ -1354,19 +2186,8 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
         inverse: bool = False,
     ) -> torch.Tensor:
         """Apply GPT-J interleaved pair RoPE on the last ``rope_dim`` dims of ``x [B, S, ..., D]``."""
-        angles = positions.float().unsqueeze(-1) * freqs_f32.unsqueeze(0)  # [S, d/2]
-        if inverse:
-            angles = -angles
-        cos = torch.cos(angles)
-        sin = torch.sin(angles)
-        view_shape = (1, positions.shape[0]) + (1,) * (x.ndim - 3) + (rope_dim // 2,)
-        cos = cos.view(view_shape)
-        sin = sin.view(view_shape)
-        tail = x[..., -rope_dim:].float()
-        a = tail[..., ::2]
-        b = tail[..., 1::2]
-        rot = torch.stack((a * cos - b * sin, a * sin + b * cos), dim=-1).reshape_as(tail)
-        return torch.cat((x[..., :-rope_dim], rot.to(dtype=x.dtype)), dim=-1)
+        cos, sin = _rope_cos_sin_torch(positions, freqs_f32)
+        return _rope_apply_cos_sin_torch(x, cos, sin, rope_dim=rope_dim, inverse=inverse)
 
     def _pack_candidate_blocks_torch(keep: torch.Tensor) -> torch.Tensor:
         """Pack bool ``[B, Q, n_blocks]`` -> uint8 ``[B, Q, ceil(n_blocks/8)]`` (LSB first)."""
@@ -1424,14 +2245,25 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
         selected = torch.where(chosen_sorted < entries, chosen_sorted, torch.full_like(chosen_sorted, -1))
         return selected.to(torch.int32), packed
 
-    def _gather_batch_rows(values: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-        """Gather ``values [B, L, D]`` at ``idx [B, Q, K]`` (negative = pad -> zero row)."""
+    def _gather_batch_rows(
+        values: torch.Tensor,
+        idx: torch.Tensor,
+        *,
+        zero_neg: bool = True,
+    ) -> torch.Tensor:
+        """Gather ``values [B, L, D]`` at ``idx [B, Q, K]`` via vectorized ``index_select``."""
         safe = idx.clamp(min=0).long()
-        bsz, q_len, k_len = safe.shape
-        dim = values.shape[-1]
-        flat_idx = safe.reshape(bsz, q_len * k_len, 1).expand(-1, -1, dim)
-        gathered = torch.gather(values, 1, flat_idx).reshape(bsz, q_len, k_len, dim)
-        return gathered * (idx >= 0).unsqueeze(-1).to(dtype=values.dtype)
+        bsz, q_len, k_len = int(safe.shape[0]), int(safe.shape[1]), int(safe.shape[2])
+        seq_l, dim = int(values.shape[1]), int(values.shape[2])
+        if bsz == 1:
+            gathered = values[0].index_select(0, safe.reshape(-1)).view(1, q_len, k_len, dim)
+        else:
+            b_offs = (torch.arange(bsz, device=values.device, dtype=torch.long) * seq_l).view(bsz, 1, 1)
+            flat_idx = (safe + b_offs).reshape(-1)
+            gathered = values.reshape(bsz * seq_l, dim).index_select(0, flat_idx).view(bsz, q_len, k_len, dim)
+        if zero_neg:
+            return gathered * (idx >= 0).unsqueeze(-1).to(dtype=values.dtype)
+        return gathered
 
     def _sparse_latent_attention_torch(
         q: torch.Tensor,             # [B, S, H, D]
@@ -1441,39 +2273,55 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
         sink: torch.Tensor,          # [H] fp32
         *,
         window_size: int = 128,
-        query_chunk: int = 64,
+        query_chunk: int = 256,
     ) -> torch.Tensor:
         bsz, seq_len, n_heads, head_dim = q.shape
+        if seq_len == 0:
+            return torch.empty_like(q)
         width = min(int(window_size), seq_len)
         scale = 1.0 / math.sqrt(head_dim)
         sink_f32 = sink.float().view(1, 1, n_heads, 1)
-        w_offs = torch.arange(width, device=q.device, dtype=torch.long).view(1, width)
+        # Zero-copy left-padded sliding window view (eliminates sliding-window torch.gather!)
+        win_pad = F.pad(window, (0, 0, width - 1, 0)) if width > 1 else window
+        w_offs_view = torch.arange(width, device=q.device, dtype=torch.long).view(1, 1, 1, width)
+        has_sel = selected.shape[-1] > 0 and compressed.shape[1] > 0
         outs: List[torch.Tensor] = []
 
         for start in range(0, seq_len, query_chunk):
             end = min(start + query_chunk, seq_len)
             q_tile = q[:, start:end]  # [B, Qc, H, D]
             qc = end - start
-            pos = torch.arange(start, end, device=q.device, dtype=torch.long).view(qc, 1)
-            wi_raw = torch.clamp(pos - width + 1, min=0) + w_offs
-            wi = torch.where(wi_raw <= pos, wi_raw, torch.full_like(wi_raw, -1))
-            wi_b = wi.unsqueeze(0).expand(bsz, -1, -1)  # [B, Qc, W]
 
-            keys = _gather_batch_rows(window, wi_b)  # [B, Qc, W, D]
-            valid = wi_b >= 0
-            if selected.shape[-1] > 0 and compressed.shape[1] > 0:
-                sel_tile = selected[:, start:end]
-                keys = torch.cat((keys, _gather_batch_rows(compressed, sel_tile)), dim=2)
-                valid = torch.cat((valid, sel_tile >= 0), dim=2)
+            # Zero-copy strided window view: [B, Qc, D, width] -> direct BF16 Tensor Core matmul
+            win_unfold = win_pad[:, start : end + width - 1, :].unfold(1, width, 1)
+            scores_win = torch.matmul(q_tile, win_unfold).float() * scale  # [B, Qc, H, width]
+            if start < width - 1:
+                pos = torch.arange(start, end, device=q.device, dtype=torch.long).view(1, qc, 1, 1)
+                win_valid = (pos + w_offs_view) >= (width - 1)
+                scores_win = scores_win.masked_fill(~win_valid, float("-inf"))
 
-            scores = torch.einsum("bqhd,bqkd->bqhk", q_tile.float(), keys.float()) * scale
-            scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
-            extra = sink_f32.expand(bsz, qc, n_heads, 1)
-            all_probs = torch.softmax(torch.cat((scores, extra), dim=-1), dim=-1)
-            probs = all_probs[..., :-1]
-            out_tile = torch.einsum("bqhk,bqkd->bqhd", probs, keys.float()).to(dtype=q.dtype)
+            win_view = win_unfold.transpose(-1, -2)  # [B, Qc, width, D]
+            if has_sel:
+                sel_tile = selected[:, start:end]  # [B, Qc, K_sel]
+                sel_keys = _gather_batch_rows(compressed, sel_tile, zero_neg=False)  # [B, Qc, K_sel, D]
+                scores_sel = torch.matmul(q_tile, sel_keys.transpose(-1, -2)).float() * scale
+                scores_sel = scores_sel.masked_fill(sel_tile.unsqueeze(2) < 0, float("-inf"))
+
+                m = torch.maximum(scores_win.max(dim=-1, keepdim=True).values, sink_f32)
+                m = torch.maximum(m, scores_sel.max(dim=-1, keepdim=True).values)
+                ew = torch.exp(scores_win - m)
+                es = torch.exp(scores_sel - m)
+                inv_denom = 1.0 / (ew.sum(dim=-1, keepdim=True) + es.sum(dim=-1, keepdim=True) + torch.exp(sink_f32 - m))
+                pw = (ew * inv_denom).to(dtype=q.dtype)
+                ps = (es * inv_denom).to(dtype=q.dtype)
+                out_tile = torch.matmul(pw, win_view) + torch.matmul(ps, sel_keys)
+            else:
+                m = torch.maximum(scores_win.max(dim=-1, keepdim=True).values, sink_f32)
+                ew = torch.exp(scores_win - m)
+                pw = (ew / (ew.sum(dim=-1, keepdim=True) + torch.exp(sink_f32 - m))).to(dtype=q.dtype)
+                out_tile = torch.matmul(pw, win_view)
             outs.append(out_tile)
-        return torch.cat(outs, dim=1)
+        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
 
     class DeepSeekV41Attention(nn.Module):
         """Exact DeepSeek-V4.1 attention matching official keys & ``vllm_loop`` LoRA hooks."""
@@ -1498,7 +2346,7 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
             idx_k_norm_w: Optional[torch.Tensor] = None,
             idx_wq_b_w: Optional[torch.Tensor] = None,
             idx_weights_proj_w: Optional[torch.Tensor] = None,
-            query_chunk: int = 64,
+            query_chunk: int = 256,
         ) -> None:
             super().__init__()
             self.layer_idx = int(layer_idx)
@@ -1569,13 +2417,14 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
             c = self.cfg
             bsz, seq_len, _ = x.shape
             pos = torch.arange(seq_len, device=x.device, dtype=torch.long)
+            rope_cos, rope_sin = _rope_cos_sin_torch(pos, self.rope_freqs)
 
             qr = dsv41_rms_norm_torch(self.wq_a(x), self.q_norm, eps=c.rms_norm_eps)
             q = self.wq_b(qr).reshape(bsz, seq_len, c.num_attention_heads, c.head_dim)
-            q = _rope_torch(q, pos, self.rope_freqs, rope_dim=c.qk_rope_head_dim, inverse=False)
+            q = _rope_apply_cos_sin_torch(q, rope_cos, rope_sin, rope_dim=c.qk_rope_head_dim, inverse=False)
 
             window = dsv41_rms_norm_torch(self.wkv(x), self.kv_norm, eps=c.rms_norm_eps)
-            window = _rope_torch(window, pos, self.rope_freqs, rope_dim=c.qk_rope_head_dim, inverse=False)
+            window = _rope_apply_cos_sin_torch(window, rope_cos, rope_sin, rope_dim=c.qk_rope_head_dim, inverse=False)
 
             if self.comp_wkv is not None:
                 if self.ratio == 1:
@@ -1608,18 +2457,24 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
                 if self.is_index_source and select_index and index_keys.shape[1] > 0:
                     with torch.no_grad():
                         iq = self.idx_wq_b(qr.detach()).reshape(bsz, seq_len, c.index_n_heads, c.index_head_dim)
-                        iq = _rope_torch(
-                            iq, pos, self.comp_rope_freqs, rope_dim=c.qk_rope_head_dim, inverse=False
+                        iq = _rope_apply_cos_sin_torch(
+                            iq, rope_cos, rope_sin, rope_dim=c.qk_rope_head_dim, inverse=False
                         )
-                        iw = self.idx_weights_proj(x.detach()).float()  # [B, S, H_idx]
+                        iw_scale = (c.index_head_dim ** -0.5) * (c.index_n_heads ** -0.5)
+                        iw = self.idx_weights_proj(x.detach()).float() * iw_scale  # [B, S, H_idx]
                         sel_chunks: List[torch.Tensor] = []
                         cand_chunks: List[torch.Tensor] = []
-                        ik_f32 = index_keys.detach().float()
-                        for st in range(0, seq_len, self.query_chunk):
-                            en = min(st + self.query_chunk, seq_len)
-                            sc = torch.einsum("bqhd,bkd->bqhk", iq[:, st:en].float(), ik_f32)
-                            sc = F.relu(sc) * (c.index_head_dim ** -0.5)
-                            sc = (sc * (iw[:, st:en].unsqueeze(-1) * (c.index_n_heads ** -0.5))).sum(dim=2)
+                        ik_t = index_keys.detach().to(dtype=iq.dtype).transpose(-1, -2)  # [B, D_idx, C]
+                        c_entries = int(index_keys.shape[1])
+                        idx_chunk = self.query_chunk if c_entries <= 2048 else min(self.query_chunk, 128)
+                        for st in range(0, seq_len, idx_chunk):
+                            en = min(st + idx_chunk, seq_len)
+                            qc = en - st
+                            # BF16 Tensor Core matmul: [B, qc*H_idx, D_idx] @ [B, D_idx, C] -> [B, qc, H_idx, C]
+                            iq_flat = iq[:, st:en].reshape(bsz, qc * c.index_n_heads, c.index_head_dim)
+                            sc = torch.matmul(iq_flat, ik_t).float().reshape(bsz, qc, c.index_n_heads, c_entries)
+                            F.relu_(sc)
+                            sc = (sc * iw[:, st:en].unsqueeze(-1)).sum(dim=2)
                             vis = (pos[st:en] + 1) // self.ratio
                             si, pk = _select_index_scores_torch(
                                 sc,
@@ -1632,9 +2487,9 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
                             sel_chunks.append(si)
                             if pk is not None:
                                 cand_chunks.append(pk)
-                        selected = torch.cat(sel_chunks, dim=1)
+                        selected = sel_chunks[0] if len(sel_chunks) == 1 else torch.cat(sel_chunks, dim=1)
                         if cand_chunks:
-                            candidates = torch.cat(cand_chunks, dim=1)
+                            candidates = cand_chunks[0] if len(cand_chunks) == 1 else torch.cat(cand_chunks, dim=1)
                 elif selected.shape[-1] == 0 and shared_kv.shape[1] > 0:
                     n_c = shared_kv.shape[1]
                     j = torch.arange(n_c, device=x.device, dtype=torch.int32).view(1, 1, n_c)
@@ -1654,7 +2509,7 @@ def _build_dsv41_torch_classes() -> Dict[str, Any]:
                 window_size=c.sliding_window,
                 query_chunk=self.query_chunk,
             )
-            inv_out = _rope_torch(core_out, pos, self.rope_freqs, rope_dim=c.qk_rope_head_dim, inverse=True)
+            inv_out = _rope_apply_cos_sin_torch(core_out, rope_cos, rope_sin, rope_dim=c.qk_rope_head_dim, inverse=True)
             grouped = inv_out.reshape(bsz, seq_len, c.o_groups, -1)
             oa = torch.cat([self.wo_a[f"g{g}"](grouped[:, :, g, :]) for g in range(c.o_groups)], dim=-1)
             out = self.wo_b(oa)
@@ -1738,7 +2593,7 @@ def load_dsv41_layer_torch(
     *,
     device: str = "cpu",
     dtype: Any = None,
-    query_chunk: int = 64,
+    query_chunk: int = 256,
 ) -> Tuple[Any, Dict[str, int]]:
     """Materialize one verified ``DeepSeekV41Layer`` directly from official safetensors shards.
 
@@ -1839,10 +2694,8 @@ def load_dsv41_layer_torch(
             w_all[0] = wr0.view(np.uint8)
             s_all[0] = sr0.view(np.uint8)
             for e in range(1, n_exp):
-                wre, _ = index.read_raw_numpy(f"{p}.ffn.experts.{e}.{proj}.weight")
-                sre, _ = index.read_raw_numpy(f"{p}.ffn.experts.{e}.{proj}.scale")
-                w_all[e] = wre.view(np.uint8)
-                s_all[e] = sre.view(np.uint8)
+                index.read_raw_into_u8(f"{p}.ffn.experts.{e}.{proj}.weight", w_all[e])
+                index.read_raw_into_u8(f"{p}.ffn.experts.{e}.{proj}.scale", s_all[e])
             packed_banks.append(
                 (
                     torch.from_numpy(w_all).to(device=device, non_blocking=(device != "cpu")),
