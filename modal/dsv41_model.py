@@ -1264,36 +1264,37 @@ def _get_triton_ops() -> Optional[Dict[str, Any]]:
         block_n = 64
         block_kb = 32
         grid = (max_tiles, triton.cdiv(n_dim, block_n))
-        _mxfp4_grouped_mm_nt_kernel[grid](
-            a_c,
-            wq,
-            ws,
-            y,
-            tile_expert,
-            tile_m_start,
-            tile_m_end,
-            num_experts,
-            n_dim,
-            k_dim,
-            k_half,
-            k_scales,
-            a_c.stride(0),
-            a_c.stride(1),
-            wq.stride(0),
-            wq.stride(1),
-            wq.stride(2),
-            ws.stride(0),
-            ws.stride(1),
-            ws.stride(2),
-            y.stride(0),
-            y.stride(1),
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_KB=block_kb,
-            COMPUTE_DTYPE=_compute_dtype_code(a_c.dtype),
-            num_warps=4,
-            num_stages=3,
-        )
+        with torch.cuda.device(a_c.device):
+            _mxfp4_grouped_mm_nt_kernel[grid](
+                a_c,
+                wq,
+                ws,
+                y,
+                tile_expert,
+                tile_m_start,
+                tile_m_end,
+                num_experts,
+                n_dim,
+                k_dim,
+                k_half,
+                k_scales,
+                a_c.stride(0),
+                a_c.stride(1),
+                wq.stride(0),
+                wq.stride(1),
+                wq.stride(2),
+                ws.stride(0),
+                ws.stride(1),
+                ws.stride(2),
+                y.stride(0),
+                y.stride(1),
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_KB=block_kb,
+                COMPUTE_DTYPE=_compute_dtype_code(a_c.dtype),
+                num_warps=4,
+                num_stages=3,
+            )
         return y
 
     def grouped_mm_nn(
@@ -1315,36 +1316,37 @@ def _get_triton_ops() -> Optional[Dict[str, Any]]:
         block_n_red = 64
         block_kb = 32
         grid = (max_tiles, triton.cdiv(k_half, block_kb))
-        _mxfp4_grouped_mm_nn_kernel[grid](
-            dy_c,
-            wq,
-            ws,
-            da,
-            tile_expert,
-            tile_m_start,
-            tile_m_end,
-            num_experts,
-            n_dim,
-            k_dim,
-            k_half,
-            k_scales,
-            dy_c.stride(0),
-            dy_c.stride(1),
-            wq.stride(0),
-            wq.stride(1),
-            wq.stride(2),
-            ws.stride(0),
-            ws.stride(1),
-            ws.stride(2),
-            da.stride(0),
-            da.stride(1),
-            BLOCK_M=block_m,
-            BLOCK_N_RED=block_n_red,
-            BLOCK_KB=block_kb,
-            COMPUTE_DTYPE=_compute_dtype_code(dy_c.dtype),
-            num_warps=4,
-            num_stages=3,
-        )
+        with torch.cuda.device(dy_c.device):
+            _mxfp4_grouped_mm_nn_kernel[grid](
+                dy_c,
+                wq,
+                ws,
+                da,
+                tile_expert,
+                tile_m_start,
+                tile_m_end,
+                num_experts,
+                n_dim,
+                k_dim,
+                k_half,
+                k_scales,
+                dy_c.stride(0),
+                dy_c.stride(1),
+                wq.stride(0),
+                wq.stride(1),
+                wq.stride(2),
+                ws.stride(0),
+                ws.stride(1),
+                ws.stride(2),
+                da.stride(0),
+                da.stride(1),
+                BLOCK_M=block_m,
+                BLOCK_N_RED=block_n_red,
+                BLOCK_KB=block_kb,
+                COMPUTE_DTYPE=_compute_dtype_code(dy_c.dtype),
+                num_warps=4,
+                num_stages=3,
+            )
         return da
 
     class _TritonSinkhorn4Fn(torch.autograd.Function):
@@ -1370,22 +1372,23 @@ def _get_triton_ops() -> Optional[Dict[str, Any]]:
 
             block_n = 32
             grid = (triton.cdiv(n_items, block_n),)
-            _sinkhorn4_fwd_kernel[grid](
-                x_flat,
-                out,
-                b_all,
-                c_all,
-                r_all,
-                s_all,
-                n_items,
-                n_items * 16,
-                n_items * 4,
-                float(eps),
-                ITERS=int(iters),
-                BLOCK_N=block_n,
-                SAVE_FOR_BWD=need_bwd,
-                num_warps=4,
-            )
+            with torch.cuda.device(x_flat.device):
+                _sinkhorn4_fwd_kernel[grid](
+                    x_flat,
+                    out,
+                    b_all,
+                    c_all,
+                    r_all,
+                    s_all,
+                    n_items,
+                    n_items * 16,
+                    n_items * 4,
+                    float(eps),
+                    ITERS=int(iters),
+                    BLOCK_N=block_n,
+                    SAVE_FOR_BWD=need_bwd,
+                    num_warps=4,
+                )
             if need_bwd:
                 ctx.save_for_backward(b_all, c_all, r_all, s_all)
             return out.reshape(orig_shape)
@@ -1400,20 +1403,21 @@ def _get_triton_ops() -> Optional[Dict[str, Any]]:
             grad_logits = torch.empty_like(g_flat)
             block_n = 32
             grid = (triton.cdiv(n_items, block_n),)
-            _sinkhorn4_bwd_kernel[grid](
-                g_flat,
-                grad_logits,
-                b_all,
-                c_all,
-                r_all,
-                s_all,
-                n_items,
-                n_items * 16,
-                n_items * 4,
-                ITERS=ctx.iters,
-                BLOCK_N=block_n,
-                num_warps=4,
-            )
+            with torch.cuda.device(g_flat.device):
+                _sinkhorn4_bwd_kernel[grid](
+                    g_flat,
+                    grad_logits,
+                    b_all,
+                    c_all,
+                    r_all,
+                    s_all,
+                    n_items,
+                    n_items * 16,
+                    n_items * 4,
+                    ITERS=ctx.iters,
+                    BLOCK_N=block_n,
+                    num_warps=4,
+                )
             return grad_logits.reshape(ctx.orig_shape), None, None
 
     _TRITON_OPS_CACHE = {
