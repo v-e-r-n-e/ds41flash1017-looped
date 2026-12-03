@@ -1,15 +1,15 @@
 # `llm-hub` Quiet-Window Cutover & Rollback Runbook (`ds41-flare-loop`)
 
 > **STOP — OWNER APPROVAL REQUIRED**
-> Never run any command in this runbook against `llm-hub` (`ssh llm-hub@llm-hub`), never run `sync-rig.sh`, and never swap live containers without explicit approval from verne after Gate 1 passes on Modal.
+> Never run any command in this runbook against `llm-hub` (`ssh llm-hub@llm-hub`), never run `sync-rig.sh`, and never swap live containers without explicit approval from the rig owner after Gate 1 passes on Modal.
 > `llm-hub` is a render target: commit candidate files to `~/dev/tools/life-os` and deploy via `ops/deploy/sync-rig.sh` (never hand-edit files directly on `llm-hub`).
 
 ---
 
 ## 0. Pre-Cutover Checklist (Must All Be True Before Starting)
 
-- [ ] **Owner sign-off:** verne approved the quiet-window cutover after reviewing the Gate 1 comparison report (`Stock Flare` vs `vllm_loop` vs `Looped Flare + MTP Distill`).
-- [ ] **Quiet window confirmed:** No active household use of `Majordomo`, `Dictator` (`:8003`), or `Buddy` (`:8040`).
+- [ ] **Owner sign-off:** Rig owner approved the quiet-window cutover after reviewing the Gate 1 comparison report (`Stock Flare` vs `vllm_loop` vs `Looped Flare + MTP Distill`).
+- [ ] **Quiet window confirmed:** No active production or interactive API workloads on `:8000` / `:8002` / `:8012`.
 - [ ] **Storage headroom verified on `llm-hub`:** Stock `/mnt/models/flare` (`496.7 GiB`, rev `1a828e726b79adef9a686afd66a588567e20d96c`) MUST remain completely untouched for 1-command rollback. Check `df -h /mnt/models /mnt/archive1` first — `/mnt/models` had `483 GiB` free on 2026-11-28, so if `/mnt/models/flare-loop` exceeds available space on `/mnt/models`, place the package on `/mnt/archive1/flare-loop` (7.3 TiB free) and bind/symlink `/mnt/models/flare-loop` or update `FLARE_HOME` in `flare-loop.env` (never delete `/mnt/models/flare`).
 - [ ] **Local publisher public key provisioned:** Render `/mnt/models/flare-loop/flare-publisher-local.json` from `rig/flare-publisher-local.json.tmpl` containing **ONLY** the 32-byte Ed25519 public key array (`[b0, ..., b31]`). Keep the private signing key offline on a trusted workstation — never place it in git or on `llm-hub`.
 - [ ] **Container image & revision pinned:** `FLARE_IMAGE` (pinned `@sha256:...` digest) and `FLARE_REVISION` in `flare-loop.env` updated to the signed Gate 1 build.
@@ -57,11 +57,9 @@ free -h
 nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv
 nvidia-smi topo -p2p r
 
-# Verify co-resident services are healthy before cutover
+# Verify co-resident CPU ASR services are healthy before cutover
 curl -fsS http://127.0.0.1:8002/health || curl -fsS http://127.0.0.1:8002/v1/models
 curl -fsS http://127.0.0.1:8012/health || curl -fsS http://127.0.0.1:8012/
-curl -fsS http://127.0.0.1:8003/health || curl -fsS http://127.0.0.1:8003/v1/models
-curl -fsS http://127.0.0.1:8040/health || curl -fsS http://127.0.0.1:8040/
 
 # Pause the llm-hub watchdog so planned container stop does not trigger auto-recovery
 # (Check exact timer/service unit name on host first)
@@ -113,18 +111,20 @@ Do **NOT** declare the cutover healthy or re-enable the watchdog until every sin
 #         and chat_template_kwargs.enable_thinking compatibility)
 python3 ~/ops/rig/ds41/verify.py
 
-# Gate B: Dictator Polisher proxy (:8003, exercises chat_template_kwargs.enable_thinking)
-~/ops/rig/rig-polisher.sh verify
+# Gate B: Explicit thinking/non-thinking API compatibility on :8000
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16,"chat_template_kwargs":{"enable_thinking":false}}' \
+  | grep -q 'choices'
 
 # Gate C: Public LiteLLM + Gatus stack (11 gates)
 ~/ops/rig/rig-public.sh verify
 
 # Gate D: Simultaneous co-resident service health (:8000 Main LLM, :8002 Qwen3-ASR,
-#         :8012 Parakeet, :8040 Buddy) — verify ASR remains CPU-only (0 MiB GPU VRAM)
+#         :8012 Parakeet) — verify ASR remains CPU-only (0 MiB GPU VRAM)
 curl -fsS http://127.0.0.1:8000/v1/models | grep -q 'DeepSeek-V4.1-Flash'
 curl -fsS http://127.0.0.1:8002/health
 curl -fsS http://127.0.0.1:8012/health
-curl -fsS http://127.0.0.1:8040/health
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
 
 # Gate E: Host RAM ceiling check (must stay strictly < 350 GiB total used on 384 GiB host)
@@ -176,7 +176,6 @@ docker rm -f ds41-flare-loop ds41-loop-vllm 2>/dev/null || true && sleep 2 && ~/
 
 ```bash
 python3 ~/ops/rig/ds41/verify.py
-~/ops/rig/rig-polisher.sh verify
 ~/ops/rig/rig-public.sh verify
 curl -fsS http://127.0.0.1:8000/v1/models | grep -q 'DeepSeek-V4.1-Flash'
 curl -fsS http://127.0.0.1:8002/health
@@ -193,9 +192,9 @@ Roll back immediately via Section 6 if **any** of the following occur:
 | Condition | Threshold / Signal | Action |
 |---|---|---|
 | Core health gate failure | Any of 9 gates in `ops/rig/ds41/verify.py` fails | Immediate rollback to `ds41-flare` |
-| Polisher / thinking API regression | `rig-polisher.sh verify` fails or `chat_template_kwargs.enable_thinking` rejected | Immediate rollback to `ds41-flare` |
+| Thinking API regression | `chat_template_kwargs.enable_thinking` toggle rejected or malformed response | Immediate rollback to `ds41-flare` |
 | Public gateway regression | Any of 11 gates in `rig-public.sh verify` fails | Immediate rollback to `ds41-flare` |
 | Host RAM pressure | Total used host RAM `≥ 350 GiB` or OOM / swap thrashing | Immediate rollback to `ds41-flare` |
-| Co-resident ASR/Buddy disruption | `:8002` / `:8012` / `:8040` unhealthy, ASR uses `> 0 MiB` GPU VRAM, or `:8002` latency regresses | Immediate rollback to `ds41-flare` |
+| Co-resident ASR disruption | `:8002` / `:8012` unhealthy, ASR uses `> 0 MiB` GPU VRAM, or `:8002` latency regresses | Immediate rollback to `ds41-flare` |
 | DSpark MTP acceptance collapse | `T=2` single-stream decode `< 450 tok/s` or wall-clock/answer slower than stock | Roll back to `ds41-flare`; re-run Modal MTP distillation |
 | Container crash loop / seccomp error | `io_uring_setup` failure or repeated restarts | Immediate rollback to `ds41-flare` |

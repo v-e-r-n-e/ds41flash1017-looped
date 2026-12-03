@@ -13,7 +13,7 @@
 # Guardrails:
 #   - Zero re-download: refuses to start if pinned HF snapshot is missing locally.
 #   - NEVER touches /mnt/models/flare (stock ds41-flare 1-command rollback preserved).
-#   - NEVER stops co-resident services (:8002 Qwen3-ASR, :8012 Parakeet, :8003 Polisher, :8040 Buddy).
+#   - NEVER stops co-resident services (:8002 Qwen3-ASR, :8012 Parakeet, rig-public).
 #   - Stops previous Engram LLM container FIRST, then verifies >=291 GiB available host RAM
 #     and <350 GiB projected total host RAM before launch.
 #   - Preserves canonical --served-model-name DeepSeek-V4.1-Flash.
@@ -43,7 +43,7 @@ DS41_EXPECTED_GPU_COUNT="${DS41_EXPECTED_GPU_COUNT:-4}"
 DS41_MIN_HOST_RAM_GIB="${DS41_MIN_HOST_RAM_GIB:-291}"
 DS41_ESTIMATED_ENGRAM_RAM_GIB="${DS41_ESTIMATED_ENGRAM_RAM_GIB:-189}"
 DS41_MAX_TOTAL_HOST_RAM_GIB="${DS41_MAX_TOTAL_HOST_RAM_GIB:-350}"
-DS41_CORESIDENT_ENDPOINTS="${DS41_CORESIDENT_ENDPOINTS:-http://127.0.0.1:8002,http://127.0.0.1:8012,http://127.0.0.1:8003,http://127.0.0.1:8040}"
+DS41_CORESIDENT_ENDPOINTS="${DS41_CORESIDENT_ENDPOINTS:-http://127.0.0.1:8002,http://127.0.0.1:8012}"
 
 # Injectable probe commands/paths for deterministic local unit testing
 RIG_DOCKER_BIN="${RIG_DOCKER_BIN:-docker}"
@@ -66,9 +66,6 @@ PREVIOUS_ENGRAM_CONTAINERS=(
 PROTECTED_SERVICES=(
   "qwen3-asr"
   "parakeet"
-  "polisher"
-  "dictator-polisher"
-  "buddy"
   "rig-public"
   "litellm"
 )
@@ -144,7 +141,7 @@ validate_config() {
   log "Validating vLLM dsv41_loop configuration..."
 
   if [ "${DS41_MODEL}" != "DeepSeek-V4.1-Flash" ]; then
-    die "DS41_MODEL must remain canonical 'DeepSeek-V4.1-Flash' for API/Polisher/Buddy compatibility (got '${DS41_MODEL}')"
+    die "DS41_MODEL must remain canonical 'DeepSeek-V4.1-Flash' for downstream OpenAI-compatible API clients (got '${DS41_MODEL}')"
   fi
 
   if [ "${DS41_LOOP_CONTAINER_NAME}" = "ds41-flare" ] || [ "${DS41_LOOP_CONTAINER_NAME}" = "ds41-flash" ]; then
@@ -277,7 +274,7 @@ check_coresident_services() {
     return 0
   fi
 
-  log "Verifying co-resident services (:8002 Qwen3-ASR, :8012 Parakeet, :8003 Polisher, :8040 Buddy)..."
+  log "Verifying co-resident services (:8002 Qwen3-ASR, :8012 Parakeet)..."
   local old_ifs="${IFS}"
   IFS=','
   local ep
@@ -417,7 +414,7 @@ main() {
   log "Launching ${DS41_LOOP_CONTAINER_NAME} serving ${DS41_MODEL} (vLLM dsv41_loop, depth=${DS41_LOOP_DEPTH}) on ${DS41_BIND_HOST}:${DS41_PORT}..."
   "${DOCKER_CMD[@]}"
   check_coresident_services
-  log "Container ${DS41_LOOP_CONTAINER_NAME} launched. Run mandatory gates: ops/rig/ds41/verify.py, rig-polisher.sh verify, rig-public.sh verify."
+  log "Container ${DS41_LOOP_CONTAINER_NAME} launched. Run mandatory gates: ops/rig/ds41/verify.py, rig-public.sh verify, and simultaneous :8000/:8002/:8012 checks."
 }
 
 main

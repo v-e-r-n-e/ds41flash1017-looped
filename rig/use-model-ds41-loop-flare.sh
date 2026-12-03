@@ -3,14 +3,14 @@
 # use-model-ds41-loop-flare.sh — Rollback-safe llm-hub switcher for Looped Flare
 # =============================================================================
 # Mirrors use-model-ds41-flare.sh safety checks while keeping stock ds41-flare
-# (/mnt/models/flare) and co-resident services (:8002/:8012/:8003/:8040) intact.
+# (/mnt/models/flare) and co-resident CPU ASR services (:8002/:8012) intact.
 #
 # Usage:
 #   ./use-model-ds41-loop-flare.sh [--dry-run] [--check-only] [--env-file PATH] [--allow-lossless-kv]
 #
 # Guardrails:
 #   - NEVER touches /mnt/models/flare (stock ds41-flare 1-command rollback preserved).
-#   - NEVER stops co-resident services (:8002 Qwen3-ASR, :8012 Parakeet, :8003 Polisher, :8040 Buddy).
+#   - NEVER stops co-resident services (:8002 Qwen3-ASR, :8012 Parakeet, rig-public).
 #   - Stops previous Engram LLM container FIRST, then verifies >=291 GiB available host RAM
 #     and <350 GiB projected total host RAM before launching.
 #   - Preserves canonical --served-model-name DeepSeek-V4.1-Flash and
@@ -50,9 +50,6 @@ PREVIOUS_ENGRAM_CONTAINERS=(
 PROTECTED_SERVICES=(
   "qwen3-asr"
   "parakeet"
-  "polisher"
-  "dictator-polisher"
-  "buddy"
   "rig-public"
   "litellm"
 )
@@ -146,7 +143,7 @@ FLARE_LOOP_ADAPTER_ID="${FLARE_LOOP_ADAPTER_ID:-R5-A@300}"
 FLARE_PUBLISHER_KEYS_CONTAINER="${FLARE_PUBLISHER_KEYS_CONTAINER:-/etc/flare/flare-publisher-local.json}"
 FLARE_TRUST_STORE_CONTAINER="${FLARE_TRUST_STORE_CONTAINER:-/etc/flare/trust-store.json}"
 FLARE_OFFLINE="${FLARE_OFFLINE:-1}"
-FLARE_CORESIDENT_ENDPOINTS="${FLARE_CORESIDENT_ENDPOINTS:-http://127.0.0.1:8002,http://127.0.0.1:8012,http://127.0.0.1:8003,http://127.0.0.1:8040}"
+FLARE_CORESIDENT_ENDPOINTS="${FLARE_CORESIDENT_ENDPOINTS:-http://127.0.0.1:8002,http://127.0.0.1:8012}"
 
 strip_trailing_slashes() {
   local p="$1"
@@ -183,7 +180,7 @@ validate_config() {
 
   # Canonical API model name check
   if [ "${FLARE_MODEL}" != "DeepSeek-V4.1-Flash" ]; then
-    die "FLARE_MODEL must remain canonical 'DeepSeek-V4.1-Flash' for API/Polisher/Buddy compatibility (got '${FLARE_MODEL}')"
+    die "FLARE_MODEL must remain canonical 'DeepSeek-V4.1-Flash' for downstream OpenAI-compatible API clients (got '${FLARE_MODEL}')"
   fi
 
   # Seccomp safety guardrail: --prefix-cache-disk MUST remain OFF
@@ -356,7 +353,7 @@ check_coresident_services() {
     return 0
   fi
 
-  log "Verifying co-resident services (:8002 Qwen3-ASR, :8012 Parakeet, :8003 Polisher, :8040 Buddy)..."
+  log "Verifying co-resident services (:8002 Qwen3-ASR, :8012 Parakeet)..."
   local old_ifs="${IFS}"
   IFS=','
   local ep
@@ -421,7 +418,7 @@ check_host_ram_budget() {
   fi
 
   if [ "${projected_total_gib}" -ge "${FLARE_MAX_TOTAL_HOST_RAM_GIB}" ]; then
-    die "Projected total host RAM (${projected_total_gib} GiB) meets/exceeds co-resident safety ceiling (${FLARE_MAX_TOTAL_HOST_RAM_GIB} GiB); refusing launch to protect :8002/:8012/:8003/:8040"
+    die "Projected total host RAM (${projected_total_gib} GiB) meets/exceeds co-resident safety ceiling (${FLARE_MAX_TOTAL_HOST_RAM_GIB} GiB); refusing launch to protect co-resident services (:8002/:8012)"
   fi
 
   log "Host RAM budget OK (available ${avail_gib} GiB >= ${FLARE_MIN_HOST_RAM_GIB} GiB; projected total ${projected_total_gib} GiB < ${FLARE_MAX_TOTAL_HOST_RAM_GIB} GiB)."
@@ -519,7 +516,7 @@ main() {
   log "Launching ${FLARE_CONTAINER_NAME} (${FLARE_IMAGE}) serving ${FLARE_MODEL} on ${FLARE_BIND_HOST}:${FLARE_PORT}..."
   "${DOCKER_CMD[@]}"
   check_coresident_services
-  log "Container ${FLARE_CONTAINER_NAME} launched. Run mandatory gates: ops/rig/ds41/verify.py, rig-polisher.sh verify, rig-public.sh verify."
+  log "Container ${FLARE_CONTAINER_NAME} launched. Run mandatory gates: ops/rig/ds41/verify.py, rig-public.sh verify, and simultaneous :8000/:8002/:8012 checks."
 }
 
 main

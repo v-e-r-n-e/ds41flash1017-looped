@@ -301,7 +301,7 @@ class TestFlareLoopSwitcher(unittest.TestCase):
 
             # Coexistence: stock /mnt/models/flare not mounted, co-resident services never stopped
             self.assertNotIn("/mnt/models/flare:", out)
-            for svc in ("qwen3-asr", "parakeet", "polisher", "buddy", "rig-public"):
+            for svc in ("qwen3-asr", "parakeet", "rig-public", "litellm"):
                 self.assertNotIn(f"rm -f {svc}", out)
 
             # Dry-run must NOT actually invoke docker
@@ -713,13 +713,10 @@ class TestRunbookAndSecurity(unittest.TestCase):
             "ops/deploy/sync-rig.sh",
             "watchdog",
             "ops/rig/ds41/verify.py",
-            "rig-polisher.sh verify",
             "rig-public.sh verify",
             ":8000",
             ":8002",
             ":8012",
-            ":8003",
-            ":8040",
             "chat_template_kwargs.enable_thinking",
             "ds41-flare",
             "ds41-flash",
