@@ -1,0 +1,17 @@
+[package]
+name = "helios-loop"
+version = "0.1.0"
+edition = "2021"
+description = "Native recurrent-depth looping extension crate for NVIDIA Flare (Helios Rust runtime)"
+license = "Apache-2.0"
+
+[lib]
+name = "helios_loop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flare-verify-pkg"
+path = "src/bin/flare_verify_pkg.rs"
+
+# Zero external crate dependencies so offline builds and air-gapped verification work deterministically.
+[dependencies]

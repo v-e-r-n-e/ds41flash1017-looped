@@ -57,7 +57,7 @@ Spawn authors with `workspace: "share"` (clean per-worker working copies) and ve
   - Build a unified, reproducible benchmark & regression suite (`eval/run_eval.py`) that can target any OpenAI-compatible endpoint (Modal `vllm_loop`, Modal Flare, or `llm-hub` after approval):
     - **Coding accuracy:** LiveCodeBench v6 (33-problem split matching `jasontitus/dsv41-loop-eval` with `1e-6` float tolerance, `seed=42`, `temp=1.0`, `top_p=1.0`, `32,768` cap, `--effort high`, plus the 104-problem expanded split).
     - **Wall-clock & speed telemetry:** C1 / C4 / C8 decode tok/s, TTFT, mean `<think>` tokens, **wall-clock seconds per solved problem**, and DSpark K=7 draft acceptance rate (matching `ops/rig/ds41/bench_concurrency.py` & `benchmark.py --acceptance`).
-    - **Household regression gates:** Tool-calling JSON schema compliance, `Dictator` polishing quality (from `ops/rig/bench_polish.py` patterns), and `Majordomo` adversarial auto-approver safety checks (`0/26` false allows).
+    - **Non-coding production regression gates:** Tool-calling JSON schema validity, non-thinking (`chat_template_kwargs.enable_thinking: false`) instruction/formatting fidelity, and prompt-injection / unsafe tool-execution safety checks (`0/26` unsafe allows).
   - Produce side-by-side comparison tables (`eval/report.py`) comparing Stock Flare vs `vllm_loop` vs Looped Flare (pre- and post-MTP distillation).
 - **Done for Tier 1 when:** Harness runs cleanly against a mock/reference endpoint, unit tests pass, and `modal/eval_runner.py` can spin up isolated 4-GPU Modal A/B runs on demand.
 
@@ -69,7 +69,7 @@ Spawn authors with `workspace: "share"` (clean per-worker working copies) and ve
     - `rig/use-model-ds41-loop-flare.sh` (mirrors `use-model-ds41-flare.sh` safety checks: PCIe P2P/RO check, `≥291 GiB` host RAM check after stopping previous Engram container, `FLARE_MEMORY_LIMIT=-1G`, `FLARE_PREFIX_CACHE_MEMORY=112G`, `FLARE_MTP_ALPHA=0.6`, `FLARE_SCHEDULER_POLICY=throughput`, `--served-model-name DeepSeek-V4.1-Flash`).
     - `rig/use-model-ds41-loop-vllm.sh` (fallback vLLM `dsv41_loop` profile mounting existing `/home/llm-hub/hf-cache` snapshot for instant zero-re-download comparison).
     - `rig/test_ds41_loop_profiles.py` (unit tests matching `ops/rig/tests/test_ds41_flare.py`).
-    - `rig/CUTOVER_RUNBOOK.md` (exact watchdog pause, deploy, `verify.py`, `rig-polisher.sh verify`, `rig-public.sh verify`, and 1-command rollback to `ds41-flare`).
+    - `rig/CUTOVER_RUNBOOK.md` (exact watchdog pause, deploy, `verify.py`, `rig-public.sh verify`, and 1-command rollback to `ds41-flare`).
 - **Done for Tier 1 when:** All scripts pass `bash -n`, `shellcheck` (if installed), and pytest unit tests locally.
 
 ### 5. `verifier` (`workspace: "inherit"`)
