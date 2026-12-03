@@ -9,13 +9,13 @@ Owned by `modal-trainer`. Implements Tiers 1–2 Modal pipelines for `deepseek-a
 | `_sdk.py` | Shared | Safe Modal SDK loader (avoids local `modal/` package shadowing; provides offline dry-run stubs). |
 | `config.py` | Shared | Exact HF/Flare pins, `DS41_ARCH` (`4 * 5120 * 2 = 40,960 B/tok` L20 state), hard tier caps (`TIER1_MAX_USD=$300`, `TIER2_MAX_USD=$2500`), secret-leak scanner. |
 | `cost.py` | Shared | Modal H200 (`$4.54+$0.25=$4.79/hr`) & B200 (`$6.25+$0.30=$6.55/hr`) estimator, hard budget & `--tier2-approved` guardrails, per-GPU VRAM budget verifier (including ~188.8 GiB host-RAM Engram accounting). |
-| `volume_stage.py` | Tier 1 | Resumable CPU-only stager caching pinned base weights & loop adapter onto Modal Volume `dsv41-weights` with SHA-256 manifest verification. |
+| `volume_stage.py` | Tier 1 | Resumable CPU-only stager caching pinned base weights & loop adapter onto Modal Volume `dsv41-weights` via `huggingface_hub[hf_xet]>=1.0.0` (`HF_XET_HIGH_PERFORMANCE=1`) with fast size+mtime/HF-verified manifests (plus opt-in parallel `--verify-sha256`). |
 | `precompute_l20.py` | Tier 1 | Single-GPU (`1× H200`) layer-streamed frozen `L0–L20` (`40 KiB/tok`) precompute onto `dsv41-l20-cache`, sharded & resumable, enforcing `≥15%` `general_instruct` replay. |
 | `distill_mtp.py` | Tier 1 | DSpark `K=7` MTP head Top-K KL + CE distillation against looped `R5-A@300` `L39` logits across coding, tool-use, JSON, and prose (with local synthetic forward/backward smoke test). |
 | `models.py` | Tier 2 | Pass-conditioned Core/Coda LoRA (`r=64–128` → `307M–593M` params), pass-conditioned MoE router adaptation (`L24–L35`), per-pass workspace EntryGates, step embeddings, LoopCD-Hidden, bit-exact `T=1` stock parity. |
 | `train_sft.py` | Tier 2 | `4×–8× H200` FSDP SFT trainer gated behind `--tier2-approved` with randomized depth `T ∈ {1, 2, 3}` and `≥15%` mixed replay. |
 | `train_rlvr.py` | Tier 2 | `4×–8× H200` GRPO/DAPO RLVR trainer gated behind `--tier2-approved` with subprocess unit-test + JSON/tool-schema verifiers and `R = R_correctness - λ_len * max(0, tokens - target_budget) - λ_format * format_penalty`. |
-| `eval_runner.py` | Tier 1 | Isolated `4× H200`/`4× B200` Modal A/B runner for `stock`, `vllm_loop`, and `flare_loop` with persistent `dsv41-eval-results` (`/vol/results`), `inspect-ai`/`inspect-evals` runtime, `--suite standard`/`full` forwarding (`--inspect-tasks`, `--inspect-limit`, `--inspect-epochs`), and guaranteed `SIGTERM` → `SIGKILL` teardown. |
+| `eval_runner.py` | Tier 1 | Isolated `4× B200`/`4× H200` Modal A/B runner for `stock_vllm` (pure `vllm>=0.34.0`, `T=1`), `vllm_loop` (zero-fork `dsv41_loop` plugin with `--adapter-path` for custom `/vol/checkpoints/...` or staged `R5-A@300`), and `stock`/`flare_loop` (SM120/SM121 workstation reference), with persistent `dsv41-eval-results` (`/vol/results`), `inspect-ai`/`inspect-evals`, and guaranteed `SIGTERM` → `SIGKILL` teardown. |
 | `tests/` | All | Automated `unittest` suite covering dry-runs, budget caps, VRAM checks, secret hygiene, synthetic forward/backward smoke tests, zero-`NotImplementedError` Tier 1 checks, and end-to-end mocked server eval lifecycles. |
 
 ## Estimated Cost & VRAM Table
@@ -47,8 +47,9 @@ python3 modal/precompute_l20.py --dry-run
 python3 modal/distill_mtp.py --dry-run
 python3 modal/train_sft.py --dry-run
 python3 modal/train_rlvr.py --dry-run
-python3 modal/eval_runner.py --profile stock --dry-run
-python3 modal/eval_runner.py --profile vllm_loop --loop-depth 2 --dry-run
+python3 modal/eval_runner.py --profile stock_vllm --gpu B200 --dry-run
+python3 modal/eval_runner.py --profile vllm_loop --loop-depth 2 --gpu B200 --dry-run
+python3 modal/eval_runner.py --profile vllm_loop --loop-depth 2 --adapter-path /vol/checkpoints/sft_tier2/final --gpu B200 --dry-run
 python3 modal/eval_runner.py --profile flare_loop --loop-depth 2 --use-distilled-mtp --dry-run
 
 # Local synthetic forward/backward smoke tests

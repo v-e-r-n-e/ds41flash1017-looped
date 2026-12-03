@@ -1,4 +1,4 @@
-"""Isolated 4-GPU Modal A/B eval runner for Stock, ``vllm_loop``, and Looped Flare.
+"""Isolated 4-GPU Modal A/B eval runner for Stock vLLM, ``vllm_loop``, and Flare.
 
 Spins up an isolated 4-GPU Modal OpenAI-compatible serving endpoint on demand,
 persists all eval JSONs, server logs, and UK AISI ``inspect_ai`` ``.eval``
@@ -11,15 +11,21 @@ and drives ``python3 -m eval.run_eval`` with apples-to-apples flags:
   - ``--suite`` (including ``standard`` and ``full`` for ``inspect_evals``)
   - ``--output-dir``
   - ``--inspect-tasks`` / ``--inspect-limit`` / ``--inspect-epochs`` (when set)
+  - ``--lcb-data-dir`` (auto-wires ``/opt/dsv41-loop-eval/bench_data`` in container)
 
-Preserves ``chat_template_kwargs.enable_thinking`` and enforces Tier 1 budget
-caps (<= $300), VRAM checks, and the ``DS41_ALLOW_PAID_MODAL=1`` remote guard
-before launching any 4-GPU container.
+Cloud A/B recommendation:
+  Use ``--profile stock_vllm`` (pure stock ``vllm>=0.34.0``, ``T=1``) and
+  ``--profile vllm_loop`` (zero-fork ``dsv41_loop`` plugin via ``VLLM_PLUGINS``
+  + ``DSV41_LOOP_DIR`` / ``DSV41_LOOP_DEPTH`` / ``DSV41_LOOP_CD_OMEGA``,
+  supporting ``--adapter-path`` for custom checkpoints under ``/vol/checkpoints/...``
+  or staged ``R5-A@300`` under ``/vol/weights/adapters/...``) on ``4x B200`` (or ``4x H200``).
+  Note: ``ghcr.io/local-inference-lab/flare`` targets ``SM120``/``SM121`` workstation
+  GPUs (RTX PRO 6000 / DGX Spark), not datacenter ``H200`` (``SM90``) or ``B200`` (``SM100``).
 
 Usage (local dry-run):
-  python3 modal/eval_runner.py --profile stock --dry-run
+  python3 modal/eval_runner.py --profile stock_vllm --gpu B200 --dry-run
+  python3 modal/eval_runner.py --profile vllm_loop --loop-depth 2 --adapter-path /vol/checkpoints/sft_tier2/final --dry-run
   python3 modal/eval_runner.py --profile vllm_loop --loop-depth 2 --suite standard --dry-run
-  python3 modal/eval_runner.py --profile flare_loop --loop-depth 2 --suite full --dry-run
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ import contextlib
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -96,6 +103,11 @@ HF_SECRET_NAME = _cfg_mod.HF_SECRET_NAME
 HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
 RESULTS_MOUNT_PATH = _cfg_mod.RESULTS_MOUNT_PATH
 RESULTS_VOLUME_NAME = _cfg_mod.RESULTS_VOLUME_NAME
+VLLM_CUDA_BASE_IMAGE = _cfg_mod.VLLM_CUDA_BASE_IMAGE
+VLLM_LOOP_EVAL_GIT_REPO = _cfg_mod.VLLM_LOOP_EVAL_GIT_REPO
+VLLM_LOOP_GIT_REPO = _cfg_mod.VLLM_LOOP_GIT_REPO
+VLLM_LOOP_PLUGIN_NAME = _cfg_mod.VLLM_LOOP_PLUGIN_NAME
+VLLM_MIN_VERSION = _cfg_mod.VLLM_MIN_VERSION
 WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
 WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
 assert_no_secrets = _cfg_mod.assert_no_secrets
@@ -111,6 +123,7 @@ format_preflight_banner = _cost_mod.format_preflight_banner
 app = modal_sdk.App("ds41-eval-runner")
 
 _CONTAINER_APP_DIR = "/app"
+_CONTAINER_LCB_BENCH_DATA_DIR = "/opt/dsv41-loop-eval/bench_data"
 _EVAL_CLIENT_PACKAGES: Tuple[str, ...] = (
     "httpx>=0.27.0",
     "openai>=1.55.0",
@@ -119,10 +132,40 @@ _EVAL_CLIENT_PACKAGES: Tuple[str, ...] = (
 )
 _LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
+_VLLM_LOOP_INSTALL_CMD = (
+    f"git clone --depth 1 {VLLM_LOOP_GIT_REPO} /opt/mlx-stq-trainer && "
+    f"git clone --depth 1 {VLLM_LOOP_EVAL_GIT_REPO} /opt/dsv41-loop-eval && "
+    "if [ -f /opt/mlx-stq-trainer/vllm_loop/pyproject.toml ] || [ -f /opt/mlx-stq-trainer/vllm_loop/setup.py ]; then "
+    "  python3 -m pip install --no-deps --no-build-isolation /opt/mlx-stq-trainer/vllm_loop; "
+    "elif [ -f /opt/dsv41-loop-eval/vllm_loop/pyproject.toml ] || [ -f /opt/dsv41-loop-eval/vllm_loop/setup.py ]; then "
+    "  python3 -m pip install --no-deps --no-build-isolation /opt/dsv41-loop-eval/vllm_loop; "
+    "elif [ -d /opt/mlx-stq-trainer/vllm_loop ]; then "
+    "  python3 -m pip install --no-deps --no-build-isolation /opt/mlx-stq-trainer; "
+    "else "
+    "  echo 'ERROR: vllm_loop plugin directory not found in upstream repos' >&2; exit 1; "
+    "fi && "
+    "python3 -c \"import importlib.metadata as m; eps = [e.name for e in m.entry_points(group='vllm.general_plugins')]; print('vllm.general_plugins:', eps)\""
+)
+
 eval_vllm_image = (
-    modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
-    .pip_install("vllm>=0.6.6", *_EVAL_CLIENT_PACKAGES)
-    .env({"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "PYTHONPATH": _CONTAINER_APP_DIR})
+    modal_sdk.Image.from_registry(VLLM_CUDA_BASE_IMAGE, add_python="3.12")
+    .entrypoint([])
+    .apt_install("git")
+    .uv_pip_install(
+        f"vllm>={VLLM_MIN_VERSION}",
+        "huggingface_hub[hf_xet]>=1.0.0",
+        *_EVAL_CLIENT_PACKAGES,
+    )
+    .run_commands(_VLLM_LOOP_INSTALL_CMD)
+    .env(
+        {
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            "VLLM_ENGINE_READY_TIMEOUT_S": "3600",
+            "VLLM_USE_RUST_FRONTEND": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTHONPATH": _CONTAINER_APP_DIR,
+        }
+    )
     .add_local_dir(str(_THIS_DIR), f"{_CONTAINER_APP_DIR}/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
     .add_local_dir(str(Path(_REPO_ROOT) / "eval"), f"{_CONTAINER_APP_DIR}/eval", ignore=_LOCAL_DIR_IGNORE)
     .add_local_dir(str(Path(_REPO_ROOT) / "flare"), f"{_CONTAINER_APP_DIR}/flare", ignore=_LOCAL_DIR_IGNORE)
@@ -130,6 +173,7 @@ eval_vllm_image = (
 
 eval_flare_image = (
     modal_sdk.Image.from_registry(FLARE_IMAGE, add_python="3.11")
+    .entrypoint([])
     .pip_install(*_EVAL_CLIENT_PACKAGES)
     .env({"PYTHONPATH": _CONTAINER_APP_DIR})
     .add_local_dir(str(_THIS_DIR), f"{_CONTAINER_APP_DIR}/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
@@ -142,7 +186,15 @@ checkpoints_volume = modal_sdk.Volume.from_name(CHECKPOINTS_VOLUME_NAME, create_
 results_volume = modal_sdk.Volume.from_name(RESULTS_VOLUME_NAME, create_if_missing=True)
 hf_secret = modal_sdk.Secret.from_name(HF_SECRET_NAME, required_keys=[HF_TOKEN_ENV_VAR])
 
-VALID_PROFILES: Tuple[str, ...] = ("stock", "vllm_loop", "flare_loop")
+VALID_PROFILES: Tuple[str, ...] = ("stock_vllm", "stock", "vllm_loop", "flare_loop")
+_B200_ATTENTION_CONFIG_JSON = (
+    '{"backend":"FLASHINFER_MLA_SPARSE_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+)
+_FLARE_SM120_COMPAT_NOTE = (
+    "WARNING: ghcr.io/local-inference-lab/flare targets SM120/SM121 workstation GPUs "
+    "(RTX PRO 6000 / DGX Spark), not datacenter H200 (SM90) or B200 (SM100). "
+    "Use --profile stock_vllm and --profile vllm_loop for Modal cloud A/B runs."
+)
 VALID_SUITES: Tuple[str, ...] = (
     "all",
     "full",
@@ -169,19 +221,21 @@ class ServerStartupError(RuntimeError):
 class EvalRunnerConfig:
     """Configuration for an isolated 4-GPU Modal A/B evaluation run."""
 
-    profile: str = "flare_loop"
+    profile: str = "stock_vllm"
     profile_name: Optional[str] = None
-    loop_depth: int = 2
+    loop_depth: int = 1
     loopcd_omega: float = 0.0
     adapter_variant: str = DEFAULT_ADAPTER_VARIANT
+    adapter_path: Optional[str] = None
     use_distilled_mtp: bool = False
     suite: str = "all"
+    lcb_data_dir: Optional[str] = None
     inspect_tasks: Optional[str] = None
     inspect_limit: Optional[int] = None
     inspect_epochs: Optional[int] = None
     inspect_log_dir: Optional[str] = None
     output_dir: str = "results/modal_ab"
-    gpu_type: str = "H200"
+    gpu_type: str = "B200"
     num_gpus: int = 4
     port: int = 8000
     max_hours: float = 1.5
@@ -190,10 +244,20 @@ class EvalRunnerConfig:
     tier: int = 1
     served_model_name: str = CANONICAL_SERVED_MODEL
 
+    def resolved_adapter_dir(self) -> str:
+        """Return explicit ``--adapter-path`` (e.g. ``/vol/checkpoints/...``) or staged variant path."""
+        if self.adapter_path:
+            return self.adapter_path.rstrip("/")
+        return f"{WEIGHTS_MOUNT_PATH}/adapters/{self.adapter_variant}"
+
     def resolved_profile_name(self) -> str:
         if self.profile_name:
             return self.profile_name
         suffix = f"_t{self.loop_depth}"
+        if self.profile == "vllm_loop" and self.adapter_path:
+            raw_tag = Path(self.adapter_path.rstrip("/")).name or "custom"
+            tag = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_tag).strip("_") or "custom"
+            return f"{self.profile}_{tag}{suffix}"
         if self.profile == "flare_loop":
             suffix += "_mtpdistill" if self.use_distilled_mtp else "_stockmtp"
         return f"{self.profile}{suffix}"
@@ -210,8 +274,12 @@ class EvalRunnerConfig:
             raise ValueError(f"Isolated A/B eval runner requires 4 GPUs (TP4), got {self.num_gpus}")
         if self.loop_depth not in (1, 2, 3):
             raise ValueError(f"loop_depth must be in {{1, 2, 3}}, got {self.loop_depth}")
-        if self.profile == "stock" and self.loop_depth != 1:
-            raise ValueError("profile='stock' only supports --loop-depth 1.")
+        if self.profile in ("stock", "stock_vllm") and self.loop_depth != 1:
+            raise ValueError(f"profile='{self.profile}' only supports --loop-depth 1.")
+        if self.profile in ("stock", "stock_vllm") and self.adapter_path:
+            raise ValueError(
+                f"profile='{self.profile}' does not accept --adapter-path (stock baseline has no loop adapter)."
+            )
         if self.max_hours <= 0.0:
             raise ValueError(f"max_hours must be > 0, got {self.max_hours}")
         if self.startup_timeout_s <= 0.0:
@@ -226,12 +294,69 @@ class EvalRunnerConfig:
             )
 
 
+def _common_vllm_serve_flags(cfg: EvalRunnerConfig, base_dir: str) -> List[str]:
+    """Build verified ``vllm serve`` flags for ``DeepSeek-V4.1-Flash-1017`` on Modal TP4."""
+    cmd = [
+        "vllm",
+        "serve",
+        base_dir,
+        "--served-model-name",
+        cfg.served_model_name,
+        "--tensor-parallel-size",
+        str(cfg.num_gpus),
+        "--tokenizer-mode",
+        "deepseek_v41",
+        "--reasoning-parser",
+        "deepseek_v41",
+        "--tool-call-parser",
+        "deepseek_v41",
+        "--enable-auto-tool-choice",
+        "--engram-config",
+        '{"cpu_offload":true}',
+        "--kv-cache-dtype",
+        "fp8",
+        "--max-model-len",
+        "131072",
+        "--language-model-only",
+        "--trust-remote-code",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(cfg.port),
+    ]
+    if cfg.gpu_type.strip().upper() == "B200":
+        cmd.extend(["--attention-config", _B200_ATTENTION_CONFIG_JSON])
+    return cmd
+
+
 def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
-    """Build exact server command and env vars for Stock, vllm_loop, or Looped Flare."""
+    """Build exact server command and env vars for Stock vLLM, vllm_loop, or Flare."""
     cfg.validate()
     base_dir = f"{WEIGHTS_MOUNT_PATH}/base/{BASE_MODEL_REVISION}"
-    adapter_dir = f"{WEIGHTS_MOUNT_PATH}/adapters/{cfg.adapter_variant}"
+    adapter_dir = cfg.resolved_adapter_dir()
     flare_dir = f"{WEIGHTS_MOUNT_PATH}/flare/{FLARE_REVISION}"
+
+    if cfg.profile == "stock_vllm":
+        cmd = _common_vllm_serve_flags(cfg, base_dir)
+        cmd.extend(["--max-num-seqs", "128"])
+        return {
+            "engine": "vllm",
+            "image": VLLM_CUDA_BASE_IMAGE,
+            "env": {
+                "DS41_REPO": BASE_MODEL_REPO,
+                "DS41_REVISION": BASE_MODEL_REVISION,
+                # Explicitly disable external plugins so stock baseline is 100% pure vLLM T=1.
+                "VLLM_PLUGINS": "",
+                "VLLM_ENGINE_READY_TIMEOUT_S": "3600",
+                "VLLM_USE_RUST_FRONTEND": "1",
+                "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            },
+            "command": cmd,
+            "notes": (
+                f"Pure stock DeepSeek-V4.1-Flash-1017 baseline on vLLM>={VLLM_MIN_VERSION} "
+                f"(T=1, zero loop plugin loaded; recommended Modal 4x B200 / 4x H200 baseline)."
+            ),
+        }
 
     if cfg.profile == "stock":
         return {
@@ -256,6 +381,8 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
                 flare_dir,
                 "--served-model-name",
                 cfg.served_model_name,
+                "--embedding-table-storage",
+                "ram",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -268,55 +395,50 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
                 "throughput",
                 "--offline",
             ],
-            "notes": "Stock Flare baseline (no --prefix-cache-disk, no --lossless-kv-compression).",
+            "notes": (
+                "Stock Flare baseline (no --prefix-cache-disk, no --lossless-kv-compression). "
+                + _FLARE_SM120_COMPAT_NOTE
+            ),
         }
 
     if cfg.profile == "vllm_loop":
+        cmd = _common_vllm_serve_flags(cfg, base_dir)
+        cmd.extend(["--enforce-eager", "--no-swa-bounded-replay"])
         return {
             "engine": "vllm_loop",
-            "image": "vllm-loop-cuda12.4",
+            "image": VLLM_CUDA_BASE_IMAGE,
             "env": {
                 "DS41_REPO": BASE_MODEL_REPO,
                 "DS41_REVISION": BASE_MODEL_REVISION,
                 "DS41_ADAPTER_REPO": ADAPTER_REPO,
-                "DS41_LOOP_DEPTH": str(cfg.loop_depth),
-                "DS41_LOOPCD_OMEGA": str(cfg.loopcd_omega),
+                "VLLM_PLUGINS": VLLM_LOOP_PLUGIN_NAME,
+                "DSV41_LOOP_DIR": adapter_dir,
+                "DSV41_LOOP_DEPTH": str(cfg.loop_depth),
+                "DSV41_LOOP_CD_OMEGA": str(cfg.loopcd_omega),
+                "VLLM_ENGINE_READY_TIMEOUT_S": "3600",
+                "VLLM_USE_RUST_FRONTEND": "1",
+                "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
             },
-            "command": [
-                "vllm",
-                "serve",
-                base_dir,
-                "--served-model-name",
-                cfg.served_model_name,
-                "--tensor-parallel-size",
-                "4",
-                "--max-model-len",
-                "131072",
-                "--enforce-eager",
-                "--no-swa-bounded-replay",
-                "--loop",
-                adapter_dir,
-                "--loop-depth",
-                str(cfg.loop_depth),
-                "--loopcd-omega",
-                str(cfg.loopcd_omega),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(cfg.port),
-            ],
-            "notes": "Upstream vllm_loop reference (--enforce-eager, --no-swa-bounded-replay).",
+            "command": cmd,
+            "notes": (
+                f"Zero-fork vllm_loop ({VLLM_LOOP_PLUGIN_NAME} plugin via VLLM_PLUGINS + "
+                f"DSV41_LOOP_DIR={adapter_dir}, DSV41_LOOP_DEPTH={cfg.loop_depth}, "
+                f"DSV41_LOOP_CD_OMEGA={cfg.loopcd_omega}; --enforce-eager --no-swa-bounded-replay)."
+            ),
         }
 
     # flare_loop
     mtp_weights = f"{WEIGHTS_MOUNT_PATH}/distilled_mtp/{cfg.adapter_variant}"
+    flare_model_path = cfg.adapter_path.rstrip("/") if cfg.adapter_path else f"{flare_dir}-loop-{cfg.adapter_variant}"
     cmd = [
         "flare",
         "run",
         "--model",
-        f"{flare_dir}-loop-{cfg.adapter_variant}",
+        flare_model_path,
         "--served-model-name",
         cfg.served_model_name,
+        "--embedding-table-storage",
+        "ram",
         "--host",
         "127.0.0.1",
         "--port",
@@ -356,7 +478,10 @@ def build_server_launch_spec(cfg: EvalRunnerConfig) -> Dict[str, Any]:
             "FLARE_DISTILLED_MTP": "1" if cfg.use_distilled_mtp else "0",
         },
         "command": cmd,
-        "notes": "Native Looped NVIDIA Flare with static CUDA graphs and isolated L24-L35 SWA KV slots.",
+        "notes": (
+            "Native Looped NVIDIA Flare with static CUDA graphs and isolated L24-L35 SWA KV slots. "
+            + _FLARE_SM120_COMPAT_NOTE
+        ),
     }
 
 
@@ -387,6 +512,8 @@ def build_eval_harness_command(
         "--output-dir",
         out_dir,
     ]
+    if cfg.lcb_data_dir:
+        cmd.extend(["--lcb-data-dir", cfg.lcb_data_dir])
     if cfg.inspect_tasks:
         cmd.extend(["--inspect-tasks", cfg.inspect_tasks])
     if cfg.inspect_limit is not None:
@@ -517,6 +644,10 @@ def _rewrite_eval_cmd_for_results_dir(
             cmd.append(inspect_dir)
     elif suite in ("standard", "full"):
         cmd.extend(["--inspect-log-dir", inspect_dir])
+
+    # Auto-wire cloned upstream LiveCodeBench bench_data inside the Modal container if present.
+    if "--lcb-data-dir" not in cmd and Path(_CONTAINER_LCB_BENCH_DATA_DIR).is_dir():
+        cmd.extend(["--lcb-data-dir", _CONTAINER_LCB_BENCH_DATA_DIR])
     return cmd
 
 
@@ -708,6 +839,23 @@ def execute_endpoint_eval_lifecycle(
     for k, v in server_spec.get("env", {}).items():
         server_env[str(k)] = str(v)
 
+    # Fail fast before burning 4-GPU startup time if vllm_loop adapter path is missing/invalid.
+    loop_dir_env = server_spec.get("env", {}).get("DSV41_LOOP_DIR")
+    if server_spec.get("engine") == "vllm_loop" and loop_dir_env:
+        ldir = Path(str(loop_dir_env))
+        missing_entries = [
+            name for name in ("loop.json", "entry.safetensors") if not (ldir / name).exists()
+        ]
+        if missing_entries:
+            err_msg = (
+                f"vllm_loop adapter directory '{ldir}' is missing required file(s): {missing_entries}. "
+                "Stage the adapter with modal/volume_stage.py or pass a valid --adapter-path."
+            )
+            server_log_path.write_text(err_msg + "\n", encoding="utf-8")
+            if volume_commit_fn is not None:
+                volume_commit_fn()
+            raise ServerStartupError(err_msg)
+
     resolved_eval_cmd = _rewrite_eval_cmd_for_results_dir(eval_cmd, profile_results_dir)
     eval_env = dict(os.environ)
     if workdir is not None:
@@ -857,7 +1005,7 @@ def execute_endpoint_eval_lifecycle(
 
 @app.function(
     image=eval_vllm_image,
-    gpu="H200:4",
+    gpu="B200:4",
     cpu=32.0,
     memory=393216,  # 384 GiB host RAM (188.8 GiB Engram tables + 112 GiB prefix cache + headroom)
     timeout=4 * 3600,
@@ -934,22 +1082,36 @@ def select_remote_eval_entrypoint(server_spec: Dict[str, Any]) -> Tuple[str, Any
     engine = server_spec.get("engine")
     if engine in ("flare", "flare_loop"):
         return ("run_flare_eval_endpoint_remote", run_flare_eval_endpoint_remote, eval_flare_image)
-    if engine == "vllm_loop":
+    if engine in ("vllm", "vllm_loop"):
         return ("run_vllm_eval_endpoint_remote", run_vllm_eval_endpoint_remote, eval_vllm_image)
     raise ValueError(f"Unsupported eval server engine '{engine}'")
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Isolated 4-GPU Modal A/B runner for Stock, vllm_loop, and Looped Flare endpoints."
+        description="Isolated 4-GPU Modal A/B runner for Stock vLLM, vllm_loop, and Flare endpoints."
     )
-    parser.add_argument("--profile", default="flare_loop", choices=VALID_PROFILES)
+    parser.add_argument("--profile", default="stock_vllm", choices=VALID_PROFILES)
     parser.add_argument("--profile-name", default=None, help="Override label passed to eval/run_eval.py.")
     parser.add_argument("--loop-depth", type=int, default=2, choices=(1, 2, 3))
     parser.add_argument("--loopcd-omega", type=float, default=0.0)
     parser.add_argument("--adapter-variant", default=DEFAULT_ADAPTER_VARIANT)
+    parser.add_argument(
+        "--adapter-path",
+        default=None,
+        help=(
+            "Explicit container path to a loop adapter checkpoint (e.g. "
+            "/vol/checkpoints/sft_tier2/final or /vol/weights/adapters/R5-A@300). "
+            "Overrides --adapter-variant when set."
+        ),
+    )
     parser.add_argument("--use-distilled-mtp", action="store_true")
     parser.add_argument("--suite", default="all", choices=VALID_SUITES)
+    parser.add_argument(
+        "--lcb-data-dir",
+        default=None,
+        help="Optional LiveCodeBench bench_data directory forwarded to eval/run_eval.py.",
+    )
     parser.add_argument(
         "--inspect-tasks",
         default=None,
@@ -973,7 +1135,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Override directory for Inspect .eval archives (defaults to /vol/results/<profile>/inspect in container).",
     )
     parser.add_argument("--output-dir", default="results/modal_ab")
-    parser.add_argument("--gpu", default="H200", choices=("H200", "B200"))
+    parser.add_argument("--gpu", default="B200", choices=("H200", "B200"))
     parser.add_argument("--num-gpus", type=int, default=4)
     parser.add_argument("--max-hours", type=float, default=1.5)
     parser.add_argument("--max-steps", type=int, default=104, help="Max eval problems / tasks cap.")
@@ -989,9 +1151,13 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
     args = parse_args(argv)
     if args.max_steps < 1:
         raise ValueError(f"--max-steps must be >= 1, got {args.max_steps}")
-    # Auto-set loop_depth=1 for stock if user did not explicitly override
+    # Auto-set loop_depth=1 for stock / stock_vllm if user did not explicitly override
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
-    loop_depth = 1 if (args.profile == "stock" and "--loop-depth" not in raw_argv) else args.loop_depth
+    loop_depth = (
+        1
+        if (args.profile in ("stock", "stock_vllm") and "--loop-depth" not in raw_argv)
+        else args.loop_depth
+    )
 
     cfg = EvalRunnerConfig(
         profile=args.profile,
@@ -999,8 +1165,10 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
         loop_depth=loop_depth,
         loopcd_omega=args.loopcd_omega,
         adapter_variant=args.adapter_variant,
+        adapter_path=args.adapter_path,
         use_distilled_mtp=args.use_distilled_mtp,
         suite=args.suite,
+        lcb_data_dir=args.lcb_data_dir,
         inspect_tasks=args.inspect_tasks,
         inspect_limit=args.inspect_limit,
         inspect_epochs=args.inspect_epochs,
@@ -1022,6 +1190,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
 
     server_spec = build_server_launch_spec(cfg)
     remote_name, remote_fn, _ = select_remote_eval_entrypoint(server_spec)
+    gpu_spec = f"{cfg.gpu_type}:{cfg.num_gpus}"
     endpoint_url = f"http://127.0.0.1:{cfg.port}/v1"
     container_out_dir = cfg.container_results_dir()
     eval_cmd = build_eval_harness_command(
@@ -1036,6 +1205,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
         "profile": cfg.profile,
         "profile_name": cfg.resolved_profile_name(),
         "remote_entrypoint": remote_name,
+        "gpu_spec": gpu_spec,
         "results_volume": RESULTS_VOLUME_NAME,
         "results_mount_path": RESULTS_MOUNT_PATH,
         "container_results_dir": container_out_dir,
@@ -1053,11 +1223,21 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
         print(json.dumps(payload, indent=2))
     else:
         print(format_preflight_banner(estimate, vram, dry_run=args.dry_run, max_steps=cfg.max_steps))
-        print(f"  Profile           : {cfg.resolved_profile_name()} (engine={server_spec['engine']}, fn={remote_name})")
+        print(
+            f"  Profile           : {cfg.resolved_profile_name()} "
+            f"(engine={server_spec['engine']}, fn={remote_name}, gpu={gpu_spec})"
+        )
         print(f"  Served Model      : {cfg.served_model_name} (chat_template_kwargs.{CHAT_TEMPLATE_THINKING_KEY})")
         print(f"  Results Volume    : {RESULTS_VOLUME_NAME} -> {container_out_dir}")
+        if server_spec.get("env", {}).get("DSV41_LOOP_DIR"):
+            print(
+                f"  Loop Adapter      : {server_spec['env']['DSV41_LOOP_DIR']} "
+                f"(depth={cfg.loop_depth}, omega={cfg.loopcd_omega})"
+            )
         print(f"  Server Command    : {' '.join(server_spec['command'])}")
         print(f"  Eval Command      : {' '.join(eval_cmd)}")
+        if server_spec.get("notes"):
+            print(f"  Notes             : {server_spec['notes']}")
 
     if args.dry_run:
         return 0
@@ -1068,9 +1248,14 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
             f"confirmation and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
+    configured_remote = (
+        remote_fn.with_options(gpu=gpu_spec)
+        if hasattr(remote_fn, "with_options")
+        else remote_fn
+    )
     run_ctx = contextlib.nullcontext() if in_modal_run else app.run()
     with run_ctx:
-        res = remote_fn.remote(
+        res = configured_remote.remote(
             server_spec,
             eval_cmd,
             max_steps=cfg.max_steps,
@@ -1086,19 +1271,21 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
 
 @app.local_entrypoint()
 def modal_entrypoint(
-    eval_profile: str = "flare_loop",
+    eval_profile: str = "stock_vllm",
     profile_name: str = "",
     loop_depth: int = 0,
     loopcd_omega: float = 0.0,
     adapter_variant: str = DEFAULT_ADAPTER_VARIANT,
+    adapter_path: str = "",
     use_distilled_mtp: bool = False,
     suite: str = "all",
+    lcb_data_dir: str = "",
     inspect_tasks: str = "",
     inspect_limit: int = 0,
     inspect_epochs: int = 0,
     inspect_log_dir: str = "",
     output_dir: str = "results/modal_ab",
-    gpu: str = "H200",
+    gpu: str = "B200",
     num_gpus: int = 4,
     max_hours: float = 1.5,
     max_steps: int = 104,
@@ -1108,7 +1295,7 @@ def modal_entrypoint(
     dry_run: bool = False,
     json_output: bool = False,
 ) -> None:
-    """Modal CLI entrypoint (`modal run modal/eval_runner.py --eval-profile stock ...`)."""
+    """Modal CLI entrypoint (`modal run modal/eval_runner.py --eval-profile stock_vllm ...`)."""
     argv: List[str] = [
         "--profile",
         eval_profile,
@@ -1137,8 +1324,12 @@ def modal_entrypoint(
         argv.extend(["--profile-name", profile_name])
     if loop_depth > 0:
         argv.extend(["--loop-depth", str(loop_depth)])
+    if adapter_path:
+        argv.extend(["--adapter-path", adapter_path])
     if use_distilled_mtp:
         argv.append("--use-distilled-mtp")
+    if lcb_data_dir:
+        argv.extend(["--lcb-data-dir", lcb_data_dir])
     if inspect_tasks:
         argv.extend(["--inspect-tasks", inspect_tasks])
     if inspect_limit > 0:

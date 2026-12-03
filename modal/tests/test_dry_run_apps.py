@@ -90,6 +90,7 @@ class TestDryRunAllModalApps(unittest.TestCase):
 
     def test_eval_runner_dry_run_all_profiles(self) -> None:
         for profile, extra in (
+            ("stock_vllm", ["--loop-depth", "1"]),
             ("stock", ["--loop-depth", "1"]),
             ("vllm_loop", ["--loop-depth", "2"]),
             ("flare_loop", ["--loop-depth", "2", "--use-distilled-mtp"]),
@@ -110,7 +111,9 @@ class TestDryRunAllModalApps(unittest.TestCase):
             self.assertIn("DeepSeek-V4.1-Flash", eval_cmd)
             self.assertIn("enable_thinking", data["openai_probe"]["chat_template_kwargs"])
             expected_fn = (
-                "run_vllm_eval_endpoint_remote" if profile == "vllm_loop" else "run_flare_eval_endpoint_remote"
+                "run_vllm_eval_endpoint_remote"
+                if profile in ("stock_vllm", "vllm_loop")
+                else "run_flare_eval_endpoint_remote"
             )
             self.assertEqual(data["remote_entrypoint"], expected_fn)
 

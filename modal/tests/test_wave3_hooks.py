@@ -32,12 +32,14 @@ from modal.distill_mtp import (
     resolve_mtp_paths,
 )
 from modal.eval_runner import (
+    VALID_PROFILES,
     VALID_SUITES,
     EvalRunnerConfig,
     ServerStartupError,
     _probe_models_endpoint,
     app as eval_app,
     build_eval_harness_command,
+    build_server_launch_spec,
     collect_eval_results_summary,
     download_results,
     eval_flare_image,
@@ -45,6 +47,7 @@ from modal.eval_runner import (
     execute_endpoint_eval_lifecycle,
     run_flare_eval_endpoint_remote,
     run_vllm_eval_endpoint_remote,
+    select_remote_eval_entrypoint,
 )
 from modal.precompute_l20 import (
     app as precompute_app,
@@ -54,8 +57,13 @@ from modal.precompute_l20 import (
     precompute_image,
 )
 from modal.volume_stage import (
+    _promote_nested_adapter_dir,
     app as volume_stage_app,
+    build_directory_checksums,
+    build_stage_specs,
     staging_image,
+    validate_manifest,
+    verify_adapter_layout,
 )
 
 
@@ -733,6 +741,222 @@ class TestModal170HydrationAndInspectSchema(unittest.TestCase):
 
         self.assertEqual(local_cfg.ADAPTER_REPO, "sliderforthewin/Looped-DeepSeek-V4.1-Flash")
         self.assertEqual(local_cfg.RESULTS_VOLUME_NAME, "dsv41-eval-results")
+
+
+class TestCloudPreflightCompatibility(unittest.TestCase):
+    def test_volume_stage_has_no_removed_hf_1_0_args_and_uses_hf_xet(self) -> None:
+        src = (_REPO_ROOT / "modal/volume_stage.py").read_text(encoding="utf-8")
+        self.assertNotIn("resume_download", src.replace("removed resume_download", ""))
+        self.assertNotIn("hf_transfer", src)
+        self.assertNotIn("HF_HUB_ENABLE_HF_TRANSFER", src)
+
+        steps_joined = " ".join(getattr(staging_image, "steps", []))
+        self.assertIn("huggingface_hub[hf_xet]>=1.0.0", steps_joined)
+        self.assertIn("HF_XET_HIGH_PERFORMANCE", steps_joined)
+
+    def test_volume_stage_adapter_patterns_and_nested_checkpoint_promotion(self) -> None:
+        specs_300 = {s.key: s for s in build_stage_specs(adapter_variant="R5-A@300")}
+        self.assertIn("loop.json", specs_300["loop_adapter"].allow_patterns)
+        self.assertIn("entry.safetensors", specs_300["loop_adapter"].allow_patterns)
+        self.assertIn("core/**", specs_300["loop_adapter"].allow_patterns)
+        self.assertIn("coda/**", specs_300["loop_adapter"].allow_patterns)
+
+        specs_250 = {s.key: s for s in build_stage_specs(adapter_variant="R5-A@250")}
+        self.assertIn("checkpoints/r5a-000250/**", specs_250["loop_adapter"].allow_patterns)
+        self.assertNotIn("loop.json", specs_250["loop_adapter"].allow_patterns)
+
+        specs_skip = {s.key: s for s in build_stage_specs(skip_adapter=True)}
+        self.assertIn("base_model", specs_skip)
+        self.assertNotIn("loop_adapter", specs_skip)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "R5-A@250"
+            nested = target / "checkpoints" / "r5a-000250"
+            (nested / "core").mkdir(parents=True)
+            (nested / "coda").mkdir(parents=True)
+            (nested / "loop.json").write_text('{"core_layers": [24, 35]}', encoding="utf-8")
+            (nested / "entry.safetensors").write_bytes(b"entry")
+            (nested / "core" / "lora.safetensors").write_bytes(b"core")
+            (nested / "coda" / "lora.safetensors").write_bytes(b"coda")
+
+            _promote_nested_adapter_dir(target, "R5-A@250")
+            ok, missing = verify_adapter_layout(target)
+            self.assertTrue(ok, missing)
+            self.assertFalse((target / "checkpoints").exists())
+
+    def test_volume_stage_fast_manifest_skips_large_sha256_and_ignores_hf_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            art = root / "base" / "rev1"
+            art.mkdir(parents=True)
+            (art / "config.json").write_text('{"hidden_size": 5120}', encoding="utf-8")
+            (art / "shard-00001.safetensors").write_bytes(b"X" * 128)
+            hf_internal = art / ".cache" / "huggingface" / "download"
+            hf_internal.mkdir(parents=True)
+            (hf_internal / "meta.lock").write_text("lock", encoding="utf-8")
+
+            records = build_directory_checksums(
+                art,
+                verify_sha256=False,
+                small_file_sha256_max_bytes=32,
+            )
+            by_rel = {r.relpath: r for r in records}
+            self.assertNotIn(".cache/huggingface/download/meta.lock", by_rel)
+            self.assertEqual(by_rel["config.json"].verification_mode, "sha256")
+            self.assertTrue(len(by_rel["config.json"].sha256) == 64)
+            self.assertEqual(by_rel["shard-00001.safetensors"].verification_mode, "hf_size_mtime")
+            self.assertEqual(by_rel["shard-00001.safetensors"].sha256, "")
+            self.assertGreater(by_rel["shard-00001.safetensors"].mtime_ns, 0)
+
+            manifest_path = root / "staging_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "volume_name": "dsv41-weights",
+                        "artifacts": {
+                            "base_model": {
+                                "target_subdir": "base/rev1",
+                                "files": [
+                                    {
+                                        "relpath": r.relpath,
+                                        "size_bytes": r.size_bytes,
+                                        "sha256": r.sha256,
+                                        "mtime_ns": r.mtime_ns,
+                                        "verification_mode": r.verification_mode,
+                                    }
+                                    for r in records
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok, errs = validate_manifest(root, manifest_path, verify_sha256=False)
+            self.assertTrue(ok, errs)
+
+            # Truncating a large shard must still be caught in fast mode
+            (art / "shard-00001.safetensors").write_bytes(b"X" * 64)
+            ok_bad, errs_bad = validate_manifest(root, manifest_path, verify_sha256=False)
+            self.assertFalse(ok_bad)
+            self.assertTrue(any("size mismatch" in e for e in errs_bad))
+
+    def test_eval_vllm_image_and_profiles_match_verified_upstream_contract(self) -> None:
+        self.assertIn("stock_vllm", VALID_PROFILES)
+        vllm_steps = " ".join(getattr(eval_vllm_image, "steps", []))
+        self.assertIn("vllm>=0.34.0", vllm_steps)
+        self.assertIn("huggingface_hub[hf_xet]>=1.0.0", vllm_steps)
+        self.assertIn("entrypoint:[]", vllm_steps)
+        self.assertIn("apt:git", vllm_steps)
+        self.assertIn("run:1cmds", vllm_steps)
+        self.assertIn("cuda:12.9.0", getattr(eval_vllm_image, "base", ""))
+
+        flare_steps = " ".join(getattr(eval_flare_image, "steps", []))
+        self.assertIn("entrypoint:[]", flare_steps)
+
+        # Pure Stock vLLM T=1 on B200
+        stock_cfg = EvalRunnerConfig(profile="stock_vllm", loop_depth=1, gpu_type="B200")
+        stock_spec = build_server_launch_spec(stock_cfg)
+        self.assertEqual(stock_spec["engine"], "vllm")
+        self.assertEqual(stock_spec["env"]["VLLM_PLUGINS"], "")
+        self.assertNotIn("DSV41_LOOP_DIR", stock_spec["env"])
+        self.assertIn("--tokenizer-mode", stock_spec["command"])
+        self.assertIn("deepseek_v41", stock_spec["command"])
+        self.assertIn("--engram-config", stock_spec["command"])
+        self.assertIn("--attention-config", stock_spec["command"])
+        for invalid_flag in ("--loop", "--loop-depth", "--loopcd-omega"):
+            self.assertNotIn(invalid_flag, stock_spec["command"])
+        fn_name, _, img = select_remote_eval_entrypoint(stock_spec)
+        self.assertEqual(fn_name, "run_vllm_eval_endpoint_remote")
+        self.assertIs(img, eval_vllm_image)
+
+        # Pure Stock vLLM on H200 omits B200-specific mxfp4 attention-config
+        stock_h200_spec = build_server_launch_spec(
+            EvalRunnerConfig(profile="stock_vllm", loop_depth=1, gpu_type="H200")
+        )
+        self.assertNotIn("--attention-config", stock_h200_spec["command"])
+
+        # stock_vllm rejects loop_depth > 1 and --adapter-path
+        with self.assertRaises(ValueError):
+            EvalRunnerConfig(profile="stock_vllm", loop_depth=2).validate()
+        with self.assertRaises(ValueError):
+            EvalRunnerConfig(
+                profile="stock_vllm", loop_depth=1, adapter_path="/vol/checkpoints/custom"
+            ).validate()
+
+    def test_vllm_loop_uses_env_plugin_contract_and_custom_adapter_path(self) -> None:
+        cfg = EvalRunnerConfig(
+            profile="vllm_loop",
+            loop_depth=2,
+            loopcd_omega=0.0,
+            adapter_path="/vol/checkpoints/sft_tier2/step_3500",
+            gpu_type="B200",
+        )
+        self.assertEqual(cfg.resolved_profile_name(), "vllm_loop_step_3500_t2")
+        spec = build_server_launch_spec(cfg)
+        self.assertEqual(spec["engine"], "vllm_loop")
+        self.assertEqual(spec["env"]["VLLM_PLUGINS"], "dsv41_loop")
+        self.assertEqual(spec["env"]["DSV41_LOOP_DIR"], "/vol/checkpoints/sft_tier2/step_3500")
+        self.assertEqual(spec["env"]["DSV41_LOOP_DEPTH"], "2")
+        self.assertEqual(spec["env"]["DSV41_LOOP_CD_OMEGA"], "0.0")
+        self.assertIn("--enforce-eager", spec["command"])
+        self.assertIn("--no-swa-bounded-replay", spec["command"])
+        # vllm serve must NEVER receive sushi's --loop / --loop-depth / --loopcd-omega CLI flags
+        for invalid_flag in ("--loop", "--loop-depth", "--loopcd-omega"):
+            self.assertNotIn(invalid_flag, spec["command"])
+
+        # Dry-run CLI with --adapter-path and --gpu B200
+        proc = _run_cli(
+            "modal/eval_runner.py",
+            [
+                "--profile",
+                "vllm_loop",
+                "--loop-depth",
+                "2",
+                "--adapter-path",
+                "/vol/checkpoints/sft_tier2/step_3500",
+                "--gpu",
+                "B200",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["gpu_spec"], "B200:4")
+        self.assertEqual(data["profile_name"], "vllm_loop_step_3500_t2")
+        self.assertEqual(
+            data["server_spec"]["env"]["DSV41_LOOP_DIR"],
+            "/vol/checkpoints/sft_tier2/step_3500",
+        )
+
+    def test_vllm_loop_lifecycle_fails_fast_when_adapter_dir_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            results_root = Path(tmp) / "results"
+            missing_dir = Path(tmp) / "does_not_exist"
+            commit_calls: List[int] = []
+            spec = {
+                "engine": "vllm_loop",
+                "env": {"DSV41_LOOP_DIR": str(missing_dir)},
+                "command": [sys.executable, "-c", "print('should never launch')"],
+            }
+            with self.assertRaises(ServerStartupError) as ctx:
+                execute_endpoint_eval_lifecycle(
+                    spec,
+                    [sys.executable, "-c", "print('eval')"],
+                    profile_name="missing_adapter_prof",
+                    results_root=results_root,
+                    volume_commit_fn=lambda: commit_calls.append(1),
+                )
+            self.assertIn("missing required file(s)", str(ctx.exception))
+            self.assertEqual(len(commit_calls), 1)
+
+    def test_flare_profiles_include_sm120_compatibility_warning(self) -> None:
+        for prof, depth in (("stock", 1), ("flare_loop", 2)):
+            spec = build_server_launch_spec(EvalRunnerConfig(profile=prof, loop_depth=depth))
+            self.assertIn("SM120", spec["notes"])
+            self.assertIn("stock_vllm", spec["notes"])
 
 
 if __name__ == "__main__":
