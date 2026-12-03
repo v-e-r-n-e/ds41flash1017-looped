@@ -22,6 +22,7 @@ import contextlib
 import gc
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -45,8 +46,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, and ``cost`` without colliding with third-party ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, and ``weights_io`` without colliding with third-party ``modal``."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -71,10 +72,11 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
         importlib.import_module(f"{pkg}._sdk"),
         importlib.import_module(f"{pkg}.config"),
         importlib.import_module(f"{pkg}.cost"),
+        importlib.import_module(f"{pkg}.weights_io"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _weights_io_mod = _import_local_modal_submodules()
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -88,6 +90,7 @@ HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
 L20_CACHE_MOUNT_PATH = _cfg_mod.L20_CACHE_MOUNT_PATH
 L20_CACHE_VOLUME_NAME = _cfg_mod.L20_CACHE_VOLUME_NAME
 MIN_MIXED_REPLAY_RATIO = _cfg_mod.MIN_MIXED_REPLAY_RATIO
+TRAINING_CUDA_BASE_IMAGE = _cfg_mod.TRAINING_CUDA_BASE_IMAGE
 WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
 WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
 assert_no_secrets = _cfg_mod.assert_no_secrets
@@ -100,21 +103,68 @@ estimate_job_cost = _cost_mod.estimate_job_cost
 estimate_vram_budget = _cost_mod.estimate_vram_budget
 format_preflight_banner = _cost_mod.format_preflight_banner
 
+load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
+materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
+
 app = modal_sdk.App("ds41-precompute-l20")
 
 _LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
 precompute_image = (
-    modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
-    .pip_install(
-        "torch>=2.5.0",
-        "transformers>=4.47.0",
+    modal_sdk.Image.from_registry(TRAINING_CUDA_BASE_IMAGE, add_python="3.11")
+    .entrypoint([])
+    .uv_pip_install(
+        "torch>=2.6.0",
+        "transformers>=4.51.0",
         "safetensors>=0.4.5",
+        "datasets>=3.0.0",
+        "huggingface_hub[hf_xet]>=1.0.0",
+        "accelerate>=1.3.0",
+        "einops>=0.8.0",
         "numpy>=1.26.0",
     )
-    .env({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", "PYTHONPATH": "/app"})
+    .env(
+        {
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTHONPATH": "/app",
+        }
+    )
     .add_local_dir(str(_MODAL_SRC_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
 )
+
+# Verified public HuggingFace curated dataset candidates per mixed-replay domain
+# (streamed lazily inside Modal containers with ordered fallbacks if a repo schema changes).
+CURATED_HF_DATASET_SOURCES: Dict[str, Tuple[Dict[str, Any], ...]] = {
+    "coding": (
+        {"path": "nvidia/OpenCodeReasoning", "name": "split_0", "split": "split_0"},
+        {"path": "open-r1/codeforces-cots", "name": "solutions", "split": "train"},
+        {"path": "HuggingFaceH4/CodeAlpaca_20K", "name": None, "split": "train"},
+        {"path": "openai/gsm8k", "name": "main", "split": "train"},
+    ),
+    "tool_calling": (
+        {"path": "Salesforce/xlam-function-calling-60k", "name": None, "split": "train"},
+        {"path": "NousResearch/hermes-function-calling-v1", "name": None, "split": "train"},
+        {"path": "glaiveai/glaive-function-calling-v2", "name": None, "split": "train"},
+    ),
+    "json_structured": (
+        {"path": "ChristianAzinn/json-training", "name": None, "split": "train"},
+        {"path": "NousResearch/json-mode-eval", "name": None, "split": "train"},
+        {"path": "teknium/OpenHermes-2.5", "name": None, "split": "train"},
+    ),
+    "general_instruct": (
+        {"path": "HuggingFaceH4/ultrachat_200k", "name": None, "split": "train_sft"},
+        {"path": "Open-Orca/SlimOrca", "name": None, "split": "train"},
+        {"path": "tatsu-lab/alpaca", "name": None, "split": "train"},
+    ),
+}
+
+DOMAIN_TO_ID: Dict[str, int] = {
+    "coding": 0,
+    "tool_calling": 1,
+    "json_structured": 2,
+    "general_instruct": 3,
+}
 
 weights_volume = modal_sdk.Volume.from_name(WEIGHTS_VOLUME_NAME, create_if_missing=True)
 l20_cache_volume = modal_sdk.Volume.from_name(L20_CACHE_VOLUME_NAME, create_if_missing=True)
@@ -256,13 +306,159 @@ def build_mixed_replay_schedule(
     return records
 
 
+def extract_prompt_and_completion(rec: Mapping[str, Any]) -> Tuple[str, str]:
+    """Normalize heterogeneous HF/JSONL chat, coding, tool-calling, or instruct records into ``(prompt, completion)``."""
+    # 1. Chat messages list (ultrachat, codeforces-cots, OpenHermes, ShareGPT-like)
+    messages = rec.get("messages") or rec.get("conversations")
+    if isinstance(messages, list) and messages:
+        prompt_parts: List[str] = []
+        completion_parts: List[str] = []
+        last_assistant_idx = -1
+        for i, m in enumerate(messages):
+            if not isinstance(m, Mapping):
+                continue
+            role = str(m.get("role") or m.get("from") or "").lower()
+            if role in ("assistant", "gpt", "model"):
+                last_assistant_idx = i
+        for i, m in enumerate(messages):
+            if not isinstance(m, Mapping):
+                continue
+            role = str(m.get("role") or m.get("from") or "user").lower()
+            content = str(m.get("content") or m.get("value") or "").strip()
+            if not content:
+                continue
+            if i == last_assistant_idx and role in ("assistant", "gpt", "model"):
+                completion_parts.append(content)
+            else:
+                prompt_parts.append(f"{role}: {content}")
+        if prompt_parts or completion_parts:
+            return "\n".join(prompt_parts).strip(), "\n".join(completion_parts).strip()
+
+    # 2. xLAM function calling (query + tools -> answers)
+    if "query" in rec and ("answers" in rec or "tools" in rec):
+        tools_str = rec.get("tools", "")
+        if not isinstance(tools_str, str):
+            tools_str = json.dumps(tools_str, ensure_ascii=False)
+        prompt = f"Available tools:\n{tools_str}\n\nUser request:\n{rec['query']}"
+        ans = rec.get("answers", "")
+        if not isinstance(ans, str):
+            ans = json.dumps(ans, ensure_ascii=False)
+        return prompt.strip(), ans.strip()
+
+    # 3. OpenCodeReasoning / CodeAlpaca / GSM8K / Alpaca / generic prompt-completion
+    prompt = str(
+        rec.get("prompt")
+        or rec.get("input")
+        or rec.get("instruction")
+        or rec.get("question")
+        or rec.get("problem")
+        or rec.get("text")
+        or ""
+    ).strip()
+    if rec.get("instruction") and rec.get("input"):
+        prompt = f"{rec['instruction']}\n\n{rec['input']}".strip()
+
+    completion = str(
+        rec.get("output")
+        or rec.get("completion")
+        or rec.get("response")
+        or rec.get("answer")
+        or rec.get("solution")
+        or ""
+    ).strip()
+    return prompt, completion
+
+
+def load_curated_hf_replay_prompts(
+    domain_targets: Mapping[str, int],
+    *,
+    dataset_sources: Mapping[str, Sequence[Mapping[str, Any]]] = CURATED_HF_DATASET_SOURCES,
+    hf_token: Optional[str] = None,
+    seed: int = 42,
+) -> Tuple[Dict[str, List[Tuple[str, str]]], Dict[str, Any]]:
+    """Stream real public HuggingFace coding/tool/JSON/instruct datasets for each replay domain.
+
+    Tries each domain's ordered candidate list with ``streaming=True`` so multi-GB repos
+    never stall disk or network, returning ``(domain -> [(prompt, completion)], source_report)``.
+    """
+    from datasets import load_dataset
+
+    by_domain: Dict[str, List[Tuple[str, str]]] = {}
+    report: Dict[str, Any] = {}
+
+    for domain, target_count in domain_targets.items():
+        if target_count <= 0:
+            by_domain[domain] = []
+            report[domain] = {"loaded": 0, "source": "none"}
+            continue
+
+        candidates = dataset_sources.get(domain, ())
+        collected: List[Tuple[str, str]] = []
+        used_sources: List[str] = []
+        errors: List[str] = []
+
+        for spec in candidates:
+            if len(collected) >= target_count:
+                break
+            ds_path = str(spec["path"])
+            ds_name = spec.get("name")
+            ds_split = str(spec.get("split", "train"))
+            try:
+                kwargs: Dict[str, Any] = {"split": ds_split, "streaming": True}
+                if hf_token:
+                    kwargs["token"] = hf_token
+                ds = load_dataset(ds_path, ds_name, **kwargs) if ds_name else load_dataset(ds_path, **kwargs)
+                if hasattr(ds, "shuffle"):
+                    ds = ds.shuffle(seed=seed, buffer_size=min(2000, max(128, target_count)))
+                added_here = 0
+                for row in ds:
+                    if not isinstance(row, Mapping):
+                        continue
+                    prompt, completion = extract_prompt_and_completion(row)
+                    if not prompt or len(prompt) < 12:
+                        continue
+                    collected.append((prompt, completion))
+                    added_here += 1
+                    if len(collected) >= target_count:
+                        break
+                if added_here > 0:
+                    used_sources.append(f"{ds_path}:{ds_split}({added_here})")
+            except Exception as exc:
+                errors.append(f"{ds_path}:{ds_split}: {type(exc).__name__}: {exc}")
+
+        by_domain[domain] = collected
+        report[domain] = {
+            "requested": int(target_count),
+            "loaded": len(collected),
+            "sources": used_sources,
+            "errors": errors[:4],
+        }
+
+    return by_domain, report
+
+
 def build_replay_prompts(
     schedule: Sequence[Mapping[str, Any]],
     *,
     prompts_path: Optional[Path] = None,
+    hf_by_domain: Optional[Mapping[str, Sequence[Tuple[str, str]]]] = None,
+    require_prompts_path: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Attach prompt text to each scheduled replay item from a staged JSONL file or domain templates."""
-    by_domain: Dict[str, List[str]] = {}
+    """Attach ``(prompt, completion, full_text)`` to each scheduled replay item.
+
+    Priority order:
+      1. Explicit staged JSONL file at ``prompts_path`` (raises ``FileNotFoundError`` if
+         ``require_prompts_path=True`` and missing).
+      2. Curated HuggingFace samples passed via ``hf_by_domain``.
+      3. Deterministic domain prompt templates (offline / smoke fallback only).
+    """
+    if require_prompts_path and (prompts_path is None or not prompts_path.exists()):
+        raise FileNotFoundError(
+            f"Explicit --prompts-file not found at {prompts_path}. "
+            "Stage the JSONL file or use --dataset-source hf for curated public HF datasets."
+        )
+
+    by_domain: Dict[str, List[Tuple[str, str]]] = {}
     if prompts_path is not None and prompts_path.exists():
         for raw_line in prompts_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -272,26 +468,39 @@ def build_replay_prompts(
                 rec = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(rec, Mapping):
+                continue
             domain = str(rec.get("domain", "general_instruct"))
-            text = rec.get("prompt") or rec.get("text")
-            if not text and isinstance(rec.get("messages"), list):
-                text = "\n".join(str(m.get("content", "")) for m in rec["messages"] if isinstance(m, dict))
-            if text:
-                by_domain.setdefault(domain, []).append(str(text))
+            prompt, completion = extract_prompt_and_completion(rec)
+            if prompt:
+                by_domain.setdefault(domain, []).append((prompt, completion))
+
+    if hf_by_domain:
+        for domain, pairs in hf_by_domain.items():
+            if pairs and not by_domain.get(domain):
+                by_domain[domain] = [(str(p), str(c)) for p, c in pairs]
 
     cursors: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for item in schedule:
         domain = str(item["domain"])
-        pool = by_domain.get(domain) or list(_DOMAIN_PROMPT_TEMPLATES.get(domain, _DOMAIN_PROMPT_TEMPLATES["general_instruct"]))
+        pool = by_domain.get(domain)
+        if not pool:
+            tmpl = _DOMAIN_PROMPT_TEMPLATES.get(domain, _DOMAIN_PROMPT_TEMPLATES["general_instruct"])
+            pool = [(t, "") for t in tmpl]
         cursor = cursors.get(domain, 0)
-        prompt_text = pool[cursor % len(pool)]
+        prompt_text, completion_text = pool[cursor % len(pool)]
         cursors[domain] = cursor + 1
+        formatted_prompt = f"[sample_id={item['sample_id']} domain={domain}]\n{prompt_text}"
+        full_text = f"{formatted_prompt}\n\n{completion_text}" if completion_text else formatted_prompt
         out.append(
             {
                 "sample_id": int(item["sample_id"]),
                 "domain": domain,
-                "prompt": f"[sample_id={item['sample_id']} domain={domain}]\n{prompt_text}",
+                "domain_id": DOMAIN_TO_ID.get(domain, DOMAIN_TO_ID["general_instruct"]),
+                "prompt": formatted_prompt,
+                "completion": completion_text,
+                "full_text": full_text,
             }
         )
     return out
@@ -555,28 +764,7 @@ def run_local_synthetic_precompute(
 
 def _load_safetensors_weight_map(base_dir: Path) -> Dict[str, Path]:
     """Resolve parameter-name -> safetensors file path from an HF checkpoint directory."""
-    index_path = base_dir / "model.safetensors.index.json"
-    if index_path.exists():
-        index_data = json.loads(index_path.read_text(encoding="utf-8"))
-        raw_map = index_data.get("weight_map", {})
-        return {k: base_dir / v for k, v in raw_map.items()}
-    single_file = base_dir / "model.safetensors"
-    if single_file.exists():
-        from safetensors import safe_open
-
-        with safe_open(str(single_file), framework="pt", device="cpu") as sf:
-            return {k: single_file for k in sf.keys()}
-    shards = sorted(base_dir.glob("*.safetensors"))
-    if not shards:
-        raise FileNotFoundError(f"No .safetensors weight files found under {base_dir}")
-    from safetensors import safe_open
-
-    wmap: Dict[str, Path] = {}
-    for spath in shards:
-        with safe_open(str(spath), framework="pt", device="cpu") as sf:
-            for k in sf.keys():
-                wmap[k] = spath
-    return wmap
+    return load_safetensors_weight_map(base_dir)
 
 
 def _materialize_prefix_to_module(
@@ -586,30 +774,19 @@ def _materialize_prefix_to_module(
     *,
     device: str,
     dtype: Any,
-) -> int:
-    """Stream only the safetensors weights matching ``prefix`` into ``module`` on ``device``."""
-    import torch
-    from safetensors import safe_open
-
-    by_file: Dict[Path, List[Tuple[str, str]]] = {}
-    for full_key, fpath in weight_map.items():
-        if full_key.startswith(prefix):
-            rel_key = full_key[len(prefix) :]
-            by_file.setdefault(fpath, []).append((full_key, rel_key))
-
-    state_dict: Dict[str, Any] = {}
-    for fpath, pairs in by_file.items():
-        with safe_open(str(fpath), framework="pt", device="cpu") as sf:
-            for full_key, rel_key in pairs:
-                tensor = sf.get_tensor(full_key)
-                if tensor.is_floating_point() and tensor.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
-                    tensor = tensor.to(dtype=dtype)
-                state_dict[rel_key] = tensor.to(device=device, non_blocking=True)
-
-    module.load_state_dict(state_dict, strict=False, assign=True)
-    module.to(device=device)
-    module.eval()
-    return len(state_dict)
+    keep_quantized_frozen: bool = True,
+    engram_cpu_offload: bool = True,
+) -> Dict[str, int]:
+    """Stream safetensors weights for ``prefix`` into ``module`` with FP8/MXFP4 & Engram CPU offload."""
+    return materialize_module_from_safetensors(
+        module,
+        prefix,
+        weight_map,
+        device=device,
+        dtype=dtype,
+        keep_quantized_frozen=keep_quantized_frozen,
+        engram_cpu_offload=engram_cpu_offload,
+    )
 
 
 def _release_module_to_meta(module: Any) -> None:
@@ -622,11 +799,42 @@ def _release_module_to_meta(module: Any) -> None:
         torch.cuda.empty_cache()
 
 
+def _forward_encoder_layer(
+    layer: Any,
+    h: Any,
+    *,
+    mask_4d: Any,
+    pos_ids: Any,
+    pos_emb: Any,
+    input_ids: Any,
+) -> Any:
+    """Invoke a DeepSeek-V4.1 encoder layer with signature-aware kwargs (supporting Engram ``input_ids``)."""
+    sig = inspect.signature(layer.forward)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    layer_kwargs: Dict[str, Any] = {
+        "attention_mask": mask_4d,
+        "position_ids": pos_ids,
+        "use_cache": False,
+    }
+    if pos_emb is not None and (accepts_var_kw or "position_embeddings" in params):
+        layer_kwargs["position_embeddings"] = pos_emb
+    if input_ids is not None and ("input_ids" in params or accepts_var_kw):
+        layer_kwargs["input_ids"] = input_ids
+    try:
+        out = layer(h, **layer_kwargs)
+    except TypeError:
+        layer_kwargs.pop("input_ids", None)
+        layer_kwargs.pop("position_embeddings", None)
+        out = layer(h, **layer_kwargs)
+    return out[0] if isinstance(out, tuple) else out
+
+
 @app.function(
     image=precompute_image,
     gpu="H200:1",
     cpu=16.0,
-    memory=262144,  # 256 GiB host RAM for prefetching L0-L20 layer chunks
+    memory=393216,  # 384 GiB host RAM for 196B Engram CPU offload + L0-L20 layer chunk prefetch
     timeout=18 * 3600,
     volumes={
         WEIGHTS_MOUNT_PATH: weights_volume,
@@ -642,15 +850,17 @@ def precompute_l20_remote(
     max_steps: int = 40,
     micro_batch_size: int = 4,
     prompts_file: Optional[str] = None,
+    dataset_source: str = "hf",
 ) -> Dict[str, Any]:
     """Modal H200 remote function executing layer-streamed L0–L20 BF16 extraction.
 
-    Streams layers ``L0..L20`` in chunks of ``layers_per_stream_chunk`` from staged
-    weights on ``/vol/weights/base/<rev>`` into H200 VRAM, executes no-grad forward
-    passes over mixed-replay shards in streaming micro-batches, writes
-    ``[tokens, 4, 5120]`` BF16 tensors (``40,960 bytes/token``) atomically as
-    ``l20_shard_XXXXX.safetensors`` to ``/vol/l20-cache``, and commits after every
-    shard so preemption loses at most 1 shard.
+    Loads curated public HuggingFace coding/tool/JSON/instruct traces (when
+    ``dataset_source="hf"``) or a staged JSONL file, streams ``L0..L20`` in chunks of
+    ``layers_per_stream_chunk`` from ``/vol/weights/base/<rev>`` with on-the-fly
+    FP8 + MXFP4 dequantization and Engram CPU offload, writes ``[tokens, 4, 5120]``
+    BF16 tensors (``40,960 bytes/token``) + ``input_ids`` + ``loss_mask`` +
+    ``sample_offsets`` + ``domain_ids`` atomically as ``l20_shard_XXXXX.safetensors``
+    to ``/vol/l20-cache``, and commits after every shard.
     """
     import torch
     from safetensors.torch import save_file as save_safetensors
@@ -668,12 +878,39 @@ def precompute_l20_remote(
         )
 
     schedule = build_mixed_replay_schedule(num_samples, DEFAULT_L20_DOMAIN_MIX, seed=42)
-    prompts_path = (
-        Path(prompts_file)
-        if prompts_file
-        else (Path(L20_CACHE_MOUNT_PATH) / "prompts.jsonl")
+    domain_targets: Dict[str, int] = {}
+    for rec in schedule:
+        d = str(rec["domain"])
+        domain_targets[d] = domain_targets.get(d, 0) + 1
+
+    dataset_report: Dict[str, Any] = {"dataset_source": dataset_source}
+    hf_by_domain: Optional[Dict[str, List[Tuple[str, str]]]] = None
+    prompts_path: Optional[Path] = Path(prompts_file) if prompts_file else None
+    require_prompts = bool(prompts_file) or dataset_source == "jsonl"
+    if prompts_path is None and dataset_source == "jsonl":
+        prompts_path = Path(L20_CACHE_MOUNT_PATH) / "prompts.jsonl"
+
+    if dataset_source == "hf" and prompts_path is None:
+        hf_token = os.environ.get(HF_TOKEN_ENV_VAR)
+        hf_by_domain, hf_report = load_curated_hf_replay_prompts(
+            domain_targets,
+            hf_token=hf_token,
+            seed=42,
+        )
+        dataset_report["hf_sources"] = hf_report
+        total_hf_loaded = sum(len(v) for v in hf_by_domain.values())
+        if total_hf_loaded == 0:
+            raise RuntimeError(
+                f"Failed to load any samples from curated HuggingFace datasets: {hf_report}. "
+                "Verify HF_TOKEN / network access or stage a JSONL file via --prompts-file."
+            )
+
+    prompt_records = build_replay_prompts(
+        schedule,
+        prompts_path=prompts_path,
+        hf_by_domain=hf_by_domain,
+        require_prompts_path=require_prompts,
     )
-    prompt_records = build_replay_prompts(schedule, prompts_path=prompts_path)
 
     total_shards = max(1, math.ceil(num_samples / shard_size_samples))
     manifest_path = cache_dir / "l20_manifest.json"
@@ -702,6 +939,7 @@ def precompute_l20_remote(
     completed_this_run = 0
     skipped_verified = 0
     total_tokens_written = 0
+    quant_summary = {"fp8_modules": 0, "mxfp4_modules": 0, "engram_cpu_tensors": 0}
 
     for shard_idx in range(total_shards):
         shard_name = f"l20_shard_{shard_idx:05d}.safetensors"
@@ -723,52 +961,80 @@ def precompute_l20_remote(
             d = str(rec["domain"])
             domain_counts[d] = domain_counts.get(d, 0) + 1
 
-        # Tokenize into streaming micro-batches
-        micro_batches: List[Tuple[Any, Any]] = []
+        # Tokenize full_text and compute exact prompt boundary for SFT completion loss_mask
+        micro_batches: List[Tuple[Any, Any, List[int], List[int]]] = []
         for mb_start in range(0, len(batch_records), max(1, micro_batch_size)):
-            mb_texts = [r["prompt"] for r in batch_records[mb_start : mb_start + micro_batch_size]]
+            mb_recs = batch_records[mb_start : mb_start + micro_batch_size]
+            mb_full = [r["full_text"] for r in mb_recs]
             enc = tokenizer(
-                mb_texts,
+                mb_full,
                 padding=True,
                 truncation=True,
                 max_length=avg_seq_len,
                 return_tensors="pt",
             )
-            micro_batches.append((enc["input_ids"], enc["attention_mask"]))
+            mb_prompt_lens: List[int] = []
+            mb_domain_ids: List[int] = []
+            for r in mb_recs:
+                mb_domain_ids.append(int(r.get("domain_id", DOMAIN_TO_ID["general_instruct"])))
+                if r.get("completion"):
+                    p_ids = tokenizer(r["prompt"], truncation=True, max_length=avg_seq_len, add_special_tokens=True)["input_ids"]
+                    mb_prompt_lens.append(len(p_ids))
+                else:
+                    mb_prompt_lens.append(0)
+            micro_batches.append((enc["input_ids"], enc["attention_mask"], mb_prompt_lens, mb_domain_ids))
 
         # Step 1: Stream embed_tokens over all micro-batches in this shard
         _materialize_prefix_to_module(
-            embed_tokens, "model.embed_tokens.", weight_map, device=device, dtype=compute_dtype
+            embed_tokens,
+            "model.embed_tokens.",
+            weight_map,
+            device=device,
+            dtype=compute_dtype,
+            keep_quantized_frozen=True,
+            engram_cpu_offload=True,
         )
         hidden_buffers: List[Any] = []
         with torch.inference_mode():
-            for input_ids, _ in micro_batches:
+            for input_ids, _, _, _ in micro_batches:
                 h = embed_tokens(input_ids.to(device=device, non_blocking=True)).to(dtype=compute_dtype)
                 hidden_buffers.append(h.cpu())
         _release_module_to_meta(embed_tokens)
 
-        # Step 2: Stream encoder layer chunks L0..L20 through H200 VRAM
+        # Step 2: Stream encoder layer chunks L0..L20 through H200 VRAM (FP8/MXFP4 + Engram CPU offload)
         if rotary_emb is not None:
             _materialize_prefix_to_module(
-                rotary_emb, "model.rotary_emb.", weight_map, device=device, dtype=compute_dtype
+                rotary_emb,
+                "model.rotary_emb.",
+                weight_map,
+                device=device,
+                dtype=compute_dtype,
+                keep_quantized_frozen=False,
+                engram_cpu_offload=False,
             )
 
         for chunk_start, chunk_end in layer_chunks:
             for layer_idx in range(chunk_start, chunk_end + 1):
-                _materialize_prefix_to_module(
+                st = _materialize_prefix_to_module(
                     layers[layer_idx],
                     f"model.layers.{layer_idx}.",
                     weight_map,
                     device=device,
                     dtype=compute_dtype,
+                    keep_quantized_frozen=True,
+                    engram_cpu_offload=True,
                 )
+                if completed_this_run == 0:
+                    quant_summary["fp8_modules"] += st["fp8_modules"]
+                    quant_summary["mxfp4_modules"] += st["mxfp4_modules"]
+                    quant_summary["engram_cpu_tensors"] += st["engram_cpu_tensors"]
 
             with torch.inference_mode():
-                for mb_idx, (input_ids, attn_mask) in enumerate(micro_batches):
+                for mb_idx, (input_ids, attn_mask, _, _) in enumerate(micro_batches):
                     h = hidden_buffers[mb_idx].to(device=device, dtype=compute_dtype, non_blocking=True)
+                    ids_dev = input_ids.to(device=device, non_blocking=True)
                     bsz, seq_len = input_ids.shape
                     pos_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
-                    # Standard causal additive mask [B, 1, S, S]
                     causal = torch.triu(
                         torch.full((seq_len, seq_len), float("-inf"), device=device, dtype=compute_dtype),
                         diagonal=1,
@@ -779,20 +1045,14 @@ def precompute_l20_remote(
                     pos_emb = rotary_emb(h, pos_ids) if rotary_emb is not None else None
 
                     for layer_idx in range(chunk_start, chunk_end + 1):
-                        layer = layers[layer_idx]
-                        layer_kwargs: Dict[str, Any] = {
-                            "attention_mask": mask_4d,
-                            "position_ids": pos_ids,
-                            "use_cache": False,
-                        }
-                        if pos_emb is not None:
-                            layer_kwargs["position_embeddings"] = pos_emb
-                        try:
-                            out = layer(h, **layer_kwargs)
-                        except TypeError:
-                            layer_kwargs.pop("position_embeddings", None)
-                            out = layer(h, **layer_kwargs)
-                        h = out[0] if isinstance(out, tuple) else out
+                        h = _forward_encoder_layer(
+                            layers[layer_idx],
+                            h,
+                            mask_4d=mask_4d,
+                            pos_ids=pos_ids,
+                            pos_emb=pos_emb,
+                            input_ids=ids_dev,
+                        )
 
                     hidden_buffers[mb_idx] = h.to(dtype=compute_dtype).cpu()
 
@@ -802,30 +1062,39 @@ def precompute_l20_remote(
         # Step 3: Pack unpadded tokens into [N_tokens, hc_streams, hidden_size] BF16 + atomic save
         token_states_list: List[Any] = []
         token_ids_list: List[Any] = []
+        loss_mask_list: List[Any] = []
+        domain_ids_out: List[int] = []
         sample_offsets: List[int] = [0]
         running_tokens = 0
 
-        for mb_idx, (input_ids, attn_mask) in enumerate(micro_batches):
-            h_mb = hidden_buffers[mb_idx]  # [B, S, D] or [B, S, 4, D]
+        for mb_idx, (input_ids, attn_mask, mb_prompt_lens, mb_domain_ids) in enumerate(micro_batches):
+            h_mb = hidden_buffers[mb_idx]
             for row in range(input_ids.shape[0]):
                 valid_len = int(attn_mask[row].sum().item())
-                if valid_len <= 0:
+                if valid_len <= 1:
                     continue
                 h_row = h_mb[row, :valid_len]
                 if h_row.ndim == 2:
-                    # Normalize standard [S, D] or flattened [S, 4*D] into [S, 4, D]
                     if h_row.shape[-1] == DS41_ARCH.hc_streams * int(getattr(model_cfg, "hidden_size", DS41_ARCH.hidden_size)):
                         h_row = h_row.view(valid_len, DS41_ARCH.hc_streams, -1)
                     else:
                         h_row = h_row.unsqueeze(1).expand(valid_len, DS41_ARCH.hc_streams, h_row.shape[-1]).contiguous()
+                p_len = min(mb_prompt_lens[row], max(0, valid_len - 2))
+                l_mask = torch.ones((valid_len,), dtype=torch.uint8)
+                if p_len > 0:
+                    l_mask[:p_len] = 0
                 token_states_list.append(h_row.to(dtype=torch.bfloat16).contiguous())
                 token_ids_list.append(input_ids[row, :valid_len].to(dtype=torch.int32).contiguous())
+                loss_mask_list.append(l_mask)
+                domain_ids_out.append(mb_domain_ids[row])
                 running_tokens += valid_len
                 sample_offsets.append(running_tokens)
 
         shard_states = torch.cat(token_states_list, dim=0).contiguous()
         shard_ids = torch.cat(token_ids_list, dim=0).contiguous()
+        shard_loss_mask = torch.cat(loss_mask_list, dim=0).contiguous()
         shard_offsets = torch.tensor(sample_offsets, dtype=torch.int64)
+        shard_domain_ids = torch.tensor(domain_ids_out, dtype=torch.int32)
 
         shard_path = cache_dir / shard_name
         tmp_shard = cache_dir / f".{shard_name}.tmp"
@@ -833,7 +1102,9 @@ def precompute_l20_remote(
             {
                 "l20_states": shard_states,
                 "input_ids": shard_ids,
+                "loss_mask": shard_loss_mask,
                 "sample_offsets": shard_offsets,
+                "domain_ids": shard_domain_ids,
             },
             str(tmp_shard),
         )
@@ -854,6 +1125,7 @@ def precompute_l20_remote(
             "size_bytes": shard_path.stat().st_size,
             "sha256": _sha256_file(shard_path),
             "domain_counts": domain_counts,
+            "dataset_source": dataset_source,
             "base_revision": BASE_MODEL_REVISION,
         }
         meta_path = cache_dir / meta_name
@@ -870,7 +1142,6 @@ def precompute_l20_remote(
             base_revision=BASE_MODEL_REVISION,
             shard_format="safetensors",
         )
-        # Commit volume after EVERY shard so preemption loses at most 1 shard
         l20_cache_volume.commit()
 
         completed_this_run += 1
@@ -884,6 +1155,8 @@ def precompute_l20_remote(
         "total_shards": total_shards,
         "total_tokens_written": total_tokens_written,
         "layer_chunks": [list(c) for c in layer_chunks],
+        "quant_summary": quant_summary,
+        "dataset_report": dataset_report,
         "manifest_path": str(manifest_path),
     }
 
@@ -898,6 +1171,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--layers-per-chunk", type=int, default=4)
     parser.add_argument("--gpu", default="H200", choices=("H200", "B200"))
     parser.add_argument("--max-steps", type=int, default=40, help="Max shards to compute this run.")
+    parser.add_argument(
+        "--dataset-source",
+        default="hf",
+        choices=("hf", "jsonl", "templates"),
+        help="Prompt dataset source: 'hf' (curated public HF coding/tool/JSON/instruct), 'jsonl', or 'templates'.",
+    )
+    parser.add_argument(
+        "--prompts-file",
+        default=None,
+        help="Optional explicit JSONL path inside Modal container (e.g. /vol/l20-cache/prompts.jsonl).",
+    )
     parser.add_argument("--prior-tier-spend-usd", type=float, default=0.0)
     parser.add_argument("--max-budget-usd", type=float, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -942,6 +1226,9 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
         "total_shards": cfg.total_shards,
         "layer_chunks": [list(c) for c in compute_layer_chunks(chunk_size=cfg.layers_per_stream_chunk)],
         "max_steps": args.max_steps,
+        "dataset_source": args.dataset_source,
+        "prompts_file": args.prompts_file,
+        "curated_hf_sources": {k: [s["path"] for s in v] for k, v in CURATED_HF_DATASET_SOURCES.items()},
         "domain_mix": dict(cfg.domain_mix),
         "dry_run": args.dry_run,
         "cost_estimate": estimate.to_dict(),
@@ -974,6 +1261,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
             f"(40.0 KiB/tok, 4x{DS41_ARCH.hidden_size} BF16)"
         )
         print(f"  Planned Cache     : {cfg.total_tokens:,} tokens across {cfg.total_shards} shards (~{cfg.estimated_cache_gb:.2f} GB)")
+        print(f"  Dataset Source    : {args.dataset_source} (engram_cpu_offload=True, fp8+mxfp4_dequant=True)")
         print(f"  Mixed Replay Mix  : {dict(cfg.domain_mix)}")
 
     if args.dry_run:
@@ -993,6 +1281,8 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
             shard_size_samples=cfg.shard_size_samples,
             layers_per_stream_chunk=cfg.layers_per_stream_chunk,
             max_steps=args.max_steps,
+            prompts_file=args.prompts_file,
+            dataset_source=args.dataset_source,
         )
     print(json.dumps(res, indent=2))
     return 0
@@ -1006,6 +1296,8 @@ def modal_entrypoint(
     layers_per_chunk: int = 4,
     gpu: str = "H200",
     max_steps: int = 40,
+    dataset_source: str = "hf",
+    prompts_file: str = "",
     prior_tier_spend_usd: float = 0.0,
     max_budget_usd: float = 0.0,
     dry_run: bool = False,
@@ -1026,9 +1318,13 @@ def modal_entrypoint(
         gpu,
         "--max-steps",
         str(max_steps),
+        "--dataset-source",
+        dataset_source,
         "--prior-tier-spend-usd",
         str(prior_tier_spend_usd),
     ]
+    if prompts_file:
+        argv.extend(["--prompts-file", prompts_file])
     if max_budget_usd > 0.0:
         argv.extend(["--max-budget-usd", str(max_budget_usd)])
     if dry_run:

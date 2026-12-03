@@ -12,9 +12,10 @@ Owned by `modal-trainer`. Implements Tiers 1–2 Modal pipelines for `deepseek-a
 | `volume_stage.py` | Tier 1 | Resumable CPU-only stager caching pinned base weights & loop adapter onto Modal Volume `dsv41-weights` via `huggingface_hub[hf_xet]>=1.0.0` (`HF_XET_HIGH_PERFORMANCE=1`) with fast size+mtime/HF-verified manifests (plus opt-in parallel `--verify-sha256`). |
 | `precompute_l20.py` | Tier 1 | Single-GPU (`1× H200`) layer-streamed frozen `L0–L20` (`40 KiB/tok`) precompute onto `dsv41-l20-cache`, sharded & resumable, enforcing `≥15%` `general_instruct` replay. |
 | `distill_mtp.py` | Tier 1 | DSpark `K=7` MTP head Top-K KL + CE distillation against looped `R5-A@300` `L39` logits across coding, tool-use, JSON, and prose (with local synthetic forward/backward smoke test). |
-| `models.py` | Tier 2 | Pass-conditioned Core/Coda LoRA (`r=64–128` → `307M–593M` params), pass-conditioned MoE router adaptation (`L24–L35`), per-pass workspace EntryGates, step embeddings, LoopCD-Hidden, bit-exact `T=1` stock parity. |
-| `train_sft.py` | Tier 2 | `4×–8× H200` FSDP SFT trainer gated behind `--tier2-approved` with randomized depth `T ∈ {1, 2, 3}` and `≥15%` mixed replay. |
-| `train_rlvr.py` | Tier 2 | `4×–8× H200` GRPO/DAPO RLVR trainer gated behind `--tier2-approved` with subprocess unit-test + JSON/tool-schema verifiers and `R = R_correctness - λ_len * max(0, tokens - target_budget) - λ_format * format_penalty`. |
+| `weights_io.py` | Shared | Blockwise FP8 (`weight_scale_inv`) & OCP MXFP4 (E2M1+UE8M0) dequantizers, 196B Engram CPU offload wrapper, on-the-fly `QuantizedFrozenLinear`, and canonical `vllm_loop` + `flare/packager/package_loop.py` adapter checkpoint exporter. |
+| `models.py` | Tier 1 & 2 | Tier 1 pilot (`r=16`, ~35M–70M params) and Tier 2 scaled (`r=64–128` → `307M–593M` params) pass-conditioned Core/Coda LoRA, MoE router adaptation (`L24–L35`), zero-init 4-stream RMSNorm EntryGate, step embeddings, LoopCD-Hidden, and bit-exact `T=1` stock parity. |
+| `train_sft.py` | Tier 1 & 2 | Resumable looped SFT trainer supporting BOTH fast **Tier 1 custom looped pilot** (`--tier 1`, `1×–2× H200`, 300–600 steps, `~$40–$55` inside `≤ $300` cap) AND **Tier 2 scaled** (`--tier 2 --tier2-approved`, `4×–8× H200`, `≤ $2,500`), exporting `vllm_loop` + `flare/packager` checkpoints to `/vol/checkpoints/<run>/adapter/`. |
+| `train_rlvr.py` | Tier 2 | `4×–8× H200` GRPO/DAPO RLVR trainer gated behind `--tier2-approved` with subprocess Python unit-test + JSON/tool-schema verifiers, frozen SFT reference KL penalty, and `R = R_correctness - λ_len * max(0, tokens - target_budget) - λ_format * format_penalty`. |
 | `eval_runner.py` | Tier 1 | Isolated `4× B200`/`4× H200` Modal A/B runner for `stock_vllm` (pure `vllm>=0.34.0`, `T=1`), `vllm_loop` (zero-fork `dsv41_loop` plugin with `--adapter-path` for custom `/vol/checkpoints/...` or staged `R5-A@300`), and `stock`/`flare_loop` (SM120/SM121 workstation reference), with persistent `dsv41-eval-results` (`/vol/results`), `inspect-ai`/`inspect-evals`, and guaranteed `SIGTERM` → `SIGKILL` teardown. |
 | `tests/` | All | Automated `unittest` suite covering dry-runs, budget caps, VRAM checks, secret hygiene, synthetic forward/backward smoke tests, zero-`NotImplementedError` Tier 1 checks, and end-to-end mocked server eval lifecycles. |
 
@@ -45,6 +46,7 @@ python3 -m unittest discover -s modal/tests -v
 python3 modal/volume_stage.py --dry-run
 python3 modal/precompute_l20.py --dry-run
 python3 modal/distill_mtp.py --dry-run
+python3 modal/train_sft.py --tier 1 --dry-run
 python3 modal/train_sft.py --dry-run
 python3 modal/train_rlvr.py --dry-run
 python3 modal/eval_runner.py --profile stock_vllm --gpu B200 --dry-run

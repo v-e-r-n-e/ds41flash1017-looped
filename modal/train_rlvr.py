@@ -11,77 +11,205 @@ Implements:
   - Strict JSON / tool-call schema verifier (supporting production agentic tool contracts)
   - GRPO group-relative advantage normalization + DAPO asymmetric clip-higher
     (``eps_low=0.20``, ``eps_high=0.28``) + dynamic sampling (filtering zero-variance groups)
-  - Full synthetic local forward/backward GRPO/DAPO smoke test + Modal 8x H200 app.
+  - Full PyTorch multi-GPU (4x–8x H200) GRPO/DAPO RLVR training loop with frozen SFT
+    reference KL penalty, quantized base weights (FP8+MXFP4) + Engram CPU offload,
+    resumable checkpointing, and canonical ``vllm_loop`` + ``flare/packager`` adapter export.
 
 Usage (local dry-run & synthetic smoke test):
   python3 modal/train_rlvr.py --dry-run
   python3 modal/train_rlvr.py --local-smoke --max-steps 20
+  modal run modal/train_rlvr.py --help
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gc
+import importlib
+import inspect
 import json
 import math
+import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import types
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # optional at parse time for standalone `modal run`
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+_THIS_DIR = Path(__file__).resolve().parent
+_MODAL_SRC_DIR = _THIS_DIR if (_THIS_DIR / "_sdk.py").exists() else Path("/app/ds41_modal")
+_REPO_ROOT = str(_MODAL_SRC_DIR.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from modal._sdk import HAS_REAL_MODAL_SDK, is_remote_launch_allowed, modal_sdk
-from modal.config import (
-    BASE_MODEL_REPO,
-    BASE_MODEL_REVISION,
-    CHECKPOINTS_MOUNT_PATH,
-    CHECKPOINTS_VOLUME_NAME,
-    DS41_ARCH,
-    HF_SECRET_NAME,
-    HF_TOKEN_ENV_VAR,
-    WEIGHTS_MOUNT_PATH,
-    WEIGHTS_VOLUME_NAME,
-    assert_no_secrets,
-)
-from modal.cost import (
-    CostEstimate,
-    VRAMBudget,
-    enforce_budget_guardrails,
-    enforce_vram_budget,
-    estimate_job_cost,
-    estimate_vram_budget,
-    format_preflight_banner,
-)
-from modal.models import SyntheticRecurrentConsumer, Tier2AdapterConfig, estimate_tier2_adapter_params
+
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, ``models``, ``weights_io`` without colliding with ``modal``."""
+    if __package__ in ("modal", "ds41_modal"):
+        pkg = __package__
+    else:
+        existing = sys.modules.get("modal")
+        mfile = getattr(existing, "__file__", None) if existing is not None else None
+        is_local = (
+            existing is not None
+            and mfile is not None
+            and os.path.realpath(str(Path(mfile).resolve().parent)) == os.path.realpath(str(_MODAL_SRC_DIR))
+        )
+        if is_local:
+            pkg = "modal"
+        else:
+            if "ds41_modal" not in sys.modules:
+                mod = types.ModuleType("ds41_modal")
+                mod.__path__ = [str(_MODAL_SRC_DIR)]
+                mod.__file__ = str(_MODAL_SRC_DIR / "__init__.py")
+                mod.__package__ = "ds41_modal"
+                sys.modules["ds41_modal"] = mod
+            pkg = "ds41_modal"
+    return (
+        importlib.import_module(f"{pkg}._sdk"),
+        importlib.import_module(f"{pkg}.config"),
+        importlib.import_module(f"{pkg}.cost"),
+        importlib.import_module(f"{pkg}.models"),
+        importlib.import_module(f"{pkg}.weights_io"),
+    )
+
+
+_sdk_mod, _cfg_mod, _cost_mod, _models_mod, _weights_io_mod = _import_local_modal_submodules()
+HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
+is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
+modal_sdk = _sdk_mod.modal_sdk
+
+BASE_MODEL_REPO = _cfg_mod.BASE_MODEL_REPO
+BASE_MODEL_REVISION = _cfg_mod.BASE_MODEL_REVISION
+CHECKPOINTS_MOUNT_PATH = _cfg_mod.CHECKPOINTS_MOUNT_PATH
+CHECKPOINTS_VOLUME_NAME = _cfg_mod.CHECKPOINTS_VOLUME_NAME
+DS41_ARCH = _cfg_mod.DS41_ARCH
+HF_SECRET_NAME = _cfg_mod.HF_SECRET_NAME
+HF_TOKEN_ENV_VAR = _cfg_mod.HF_TOKEN_ENV_VAR
+L20_CACHE_MOUNT_PATH = _cfg_mod.L20_CACHE_MOUNT_PATH
+L20_CACHE_VOLUME_NAME = _cfg_mod.L20_CACHE_VOLUME_NAME
+TRAINING_CUDA_BASE_IMAGE = _cfg_mod.TRAINING_CUDA_BASE_IMAGE
+WEIGHTS_MOUNT_PATH = _cfg_mod.WEIGHTS_MOUNT_PATH
+WEIGHTS_VOLUME_NAME = _cfg_mod.WEIGHTS_VOLUME_NAME
+assert_no_secrets = _cfg_mod.assert_no_secrets
+
+CostEstimate = _cost_mod.CostEstimate
+VRAMBudget = _cost_mod.VRAMBudget
+enforce_budget_guardrails = _cost_mod.enforce_budget_guardrails
+enforce_vram_budget = _cost_mod.enforce_vram_budget
+estimate_job_cost = _cost_mod.estimate_job_cost
+estimate_vram_budget = _cost_mod.estimate_vram_budget
+format_preflight_banner = _cost_mod.format_preflight_banner
+
+SyntheticRecurrentConsumer = _models_mod.SyntheticRecurrentConsumer
+Tier2AdapterConfig = _models_mod.Tier2AdapterConfig
+build_torch_loop_adapter_suite = _models_mod.build_torch_loop_adapter_suite
+estimate_tier2_adapter_params = _models_mod.estimate_tier2_adapter_params
+
+load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
+materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
 
 app = modal_sdk.App("ds41-train-rlvr-tier2")
 
+_LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
+
 rlvr_image = (
-    modal_sdk.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
-    .pip_install(
-        "torch>=2.5.0",
-        "transformers>=4.47.0",
+    modal_sdk.Image.from_registry(TRAINING_CUDA_BASE_IMAGE, add_python="3.11")
+    .entrypoint([])
+    .uv_pip_install(
+        "torch>=2.6.0",
+        "transformers>=4.51.0",
         "safetensors>=0.4.5",
+        "datasets>=3.0.0",
+        "peft>=0.14.0",
+        "accelerate>=1.3.0",
+        "huggingface_hub[hf_xet]>=1.0.0",
+        "einops>=0.8.0",
         "numpy>=1.26.0",
     )
     .env(
         {
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "NCCL_DEBUG": "WARN",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTHONPATH": "/app",
         }
     )
+    .add_local_dir(str(_MODAL_SRC_DIR), "/app/ds41_modal", ignore=_LOCAL_DIR_IGNORE)
 )
 
 weights_volume = modal_sdk.Volume.from_name(WEIGHTS_VOLUME_NAME, create_if_missing=True)
+l20_cache_volume = modal_sdk.Volume.from_name(L20_CACHE_VOLUME_NAME, create_if_missing=True)
 checkpoints_volume = modal_sdk.Volume.from_name(CHECKPOINTS_VOLUME_NAME, create_if_missing=True)
 hf_secret = modal_sdk.Secret.from_name(HF_SECRET_NAME, required_keys=[HF_TOKEN_ENV_VAR])
+
+# Built-in verifiable Python + JSON/tool-schema tasks (augmented by HF MBPP/CodeContests or staged JSONL)
+_BUILTIN_VERIFIABLE_TASKS: Tuple[Dict[str, Any], ...] = (
+    {
+        "task_id": "py_lis_length",
+        "verifier": "python",
+        "prompt": (
+            "Write a Python function `lis_length(nums: list[int]) -> int` returning the length "
+            "of the strictly increasing subsequence in O(n log n) time. Output your final code in a ```python``` block."
+        ),
+        "test_code": (
+            "assert lis_length([]) == 0\n"
+            "assert lis_length([10, 9, 2, 5, 3, 7, 101, 18]) == 4\n"
+            "assert lis_length([0, 1, 0, 3, 2, 3]) == 4\n"
+            "assert lis_length([7, 7, 7, 7]) == 1\n"
+        ),
+    },
+    {
+        "task_id": "py_merge_intervals",
+        "verifier": "python",
+        "prompt": (
+            "Write a Python function `merge_intervals(intervals: list[list[int]]) -> list[list[int]]` "
+            "that merges all overlapping intervals and returns them sorted. Output your final code in a ```python``` block."
+        ),
+        "test_code": (
+            "assert merge_intervals([[1,3],[2,6],[8,10],[15,18]]) == [[1,6],[8,10],[15,18]]\n"
+            "assert merge_intervals([[1,4],[4,5]]) == [[1,5]]\n"
+            "assert merge_intervals([]) == []\n"
+        ),
+    },
+    {
+        "task_id": "tool_search_docs",
+        "verifier": "json_schema",
+        "prompt": (
+            "Emit ONLY a strict JSON object with keys `tool` (must be `search_docs`) and "
+            "`args` (`query`: string, `limit`: integer). Search for 'sliding window attention' with limit 5."
+        ),
+        "schema": {
+            "type": "object",
+            "required": ["tool", "args"],
+            "additionalProperties": False,
+            "properties": {
+                "tool": {"type": "string", "enum": ["search_docs"]},
+                "args": {
+                    "type": "object",
+                    "required": ["query", "limit"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                },
+            },
+        },
+    },
+)
+
+_PYTHON_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -97,12 +225,15 @@ class RewardConfig:
 class RLVRTrainConfig:
     """Configuration for Tier 2 GRPO / DAPO RLVR on 4x–8x H200."""
 
+    run_name: str = "rlvr_tier2"
     gpu_type: str = "H200"
     num_gpus: int = 8
     max_steps: int = 1200
+    checkpoint_every: int = 100
     group_size: int = 8               # G rollouts per prompt
     prompts_per_step: int = 16
     seq_len: int = 16384
+    max_new_tokens: int = 1024
     lora_rank: int = 96
     router_lora_rank: int = 48
     loop_depth: int = 2               # Primary RLVR depth (can mix T=2,3)
@@ -114,6 +245,9 @@ class RLVRTrainConfig:
     target_budget: int = 8192
     lambda_len: float = 1e-4
     lambda_format: float = 0.25
+    temperature: float = 1.0
+    init_adapter_path: Optional[str] = None
+    tasks_file: Optional[str] = None
     gradient_checkpointing: bool = True
     seed: int = 42
 
@@ -204,6 +338,14 @@ def evaluate_format_penalty(response_text: str, *, require_think_tags: bool = Fa
     return min(1.0, round(penalty, 4)), {"issues": issues, "final_answer": final_answer}
 
 
+def extract_python_code(text: str) -> str:
+    """Extract the last fenced Python code block, or return stripped text if unfenced."""
+    matches = _PYTHON_CODE_BLOCK_RE.findall(text)
+    if matches:
+        return matches[-1].strip()
+    return text.strip()
+
+
 def verify_python_unit_tests(
     candidate_code: str,
     test_code: str,
@@ -284,7 +426,6 @@ def verify_json_tool_schema(
         if expected_type is not None:
             py_type = _JSON_TYPE_MAP.get(expected_type)
             if py_type is not None:
-                # In Python, bool is a subclass of int; reject bool when integer/number is required
                 if expected_type in ("integer", "number") and isinstance(val, bool):
                     errors.append(f"{path}: expected {expected_type}, got boolean")
                     return
@@ -314,16 +455,115 @@ def verify_json_tool_schema(
     return {"passed": passed, "r_correctness": 1.0 if passed else 0.0, "errors": errors, "parsed": parsed}
 
 
+def grade_rlvr_rollout(
+    task: Mapping[str, Any],
+    response_text: str,
+    num_tokens: int,
+    *,
+    target_budget: int = 8192,
+    lambda_len: float = 1e-4,
+    lambda_format: float = 0.25,
+) -> Dict[str, Any]:
+    """Grade one rollout against a verifiable Python or JSON/tool-schema task."""
+    fmt_pen, diag = evaluate_format_penalty(response_text, require_think_tags=False)
+    final_ans = str(diag.get("final_answer", response_text))
+    verifier_type = str(task.get("verifier", "python"))
+
+    if verifier_type == "python":
+        code = extract_python_code(final_ans)
+        v_res = verify_python_unit_tests(code, str(task.get("test_code", "assert True")))
+    elif verifier_type == "json_schema":
+        v_res = verify_json_tool_schema(final_ans, task.get("schema", {}))
+    else:
+        v_res = {"passed": False, "r_correctness": 0.0}
+
+    r_corr = float(v_res.get("r_correctness", 0.0))
+    reward = compute_length_efficiency_reward(
+        r_corr,
+        tokens=num_tokens,
+        target_budget=target_budget,
+        lambda_len=lambda_len,
+        lambda_format=lambda_format,
+        format_penalty=fmt_pen,
+    )
+    return {
+        "reward": reward,
+        "r_correctness": r_corr,
+        "format_penalty": fmt_pen,
+        "tokens": num_tokens,
+        "passed": bool(v_res.get("passed", False)),
+    }
+
+
+def load_verifiable_rlvr_tasks(
+    *,
+    tasks_file: Optional[Path] = None,
+    hf_token: Optional[str] = None,
+    max_hf_tasks: int = 512,
+) -> List[Dict[str, Any]]:
+    """Load verifiable RLVR tasks from staged JSONL, HuggingFace MBPP/CodeContests, or built-ins."""
+    tasks: List[Dict[str, Any]] = []
+    if tasks_file is not None:
+        if not tasks_file.exists():
+            raise FileNotFoundError(f"RLVR --tasks-file not found: {tasks_file}")
+        for raw in tasks_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if isinstance(rec, Mapping) and rec.get("prompt"):
+                tasks.append(dict(rec))
+        if tasks:
+            return tasks
+
+    # Attempt to stream verified public Python unit-test problems (google-research-datasets/mbpp)
+    try:
+        from datasets import load_dataset
+
+        kwargs: Dict[str, Any] = {"split": "train", "streaming": True}
+        if hf_token:
+            kwargs["token"] = hf_token
+        ds = load_dataset("google-research-datasets/mbpp", "sanitized", **kwargs)
+        for idx, row in enumerate(ds):
+            if idx >= max_hf_tasks:
+                break
+            prompt = str(row.get("prompt") or row.get("text") or "").strip()
+            tests = row.get("test_list") or []
+            if prompt and isinstance(tests, list) and tests:
+                tasks.append(
+                    {
+                        "task_id": f"mbpp_{row.get('task_id', idx)}",
+                        "verifier": "python",
+                        "prompt": f"{prompt}\n\nProvide your solution inside a ```python``` block.",
+                        "test_code": "\n".join(str(t) for t in tests),
+                    }
+                )
+    except Exception:
+        pass
+
+    # Always mix in built-in Python + strict JSON/tool-schema verifiers
+    tasks.extend(dict(t) for t in _BUILTIN_VERIFIABLE_TASKS)
+    return tasks
+
+
 # ---------------------------------------------------------------------------
 # GRPO / DAPO Advantage & Clipped Surrogate Math
 # ---------------------------------------------------------------------------
 def compute_grpo_dapo_advantages(
-    group_rewards: np.ndarray,
+    group_rewards: Any,
     *,
     dynamic_sampling: bool = True,
     eps: float = 1e-8,
-) -> Tuple[np.ndarray, bool]:
+) -> Tuple[Any, bool]:
     """Compute group-relative advantages; optionally flag zero-variance groups (DAPO)."""
+    if np is None:
+        vals = [float(x) for x in group_rewards]
+        mean = sum(vals) / max(1, len(vals))
+        var = sum((v - mean) ** 2 for v in vals) / max(1, len(vals))
+        std = math.sqrt(var)
+        if dynamic_sampling and std < 1e-7:
+            return [0.0 for _ in vals], True
+        return [(v - mean) / (std + eps) for v in vals], False
     rewards = np.asarray(group_rewards, dtype=np.float64)
     std = float(np.std(rewards))
     if dynamic_sampling and std < 1e-7:
@@ -334,23 +574,18 @@ def compute_grpo_dapo_advantages(
 
 
 def compute_dapo_surrogate_loss_and_dlogp(
-    new_logp: np.ndarray,
-    old_logp: np.ndarray,
-    ref_logp: np.ndarray,
-    advantages: np.ndarray,
+    new_logp: Any,
+    old_logp: Any,
+    ref_logp: Any,
+    advantages: Any,
     *,
     clip_eps_low: float = 0.20,
     clip_eps_high: float = 0.28,
     kl_beta: float = 0.01,
-) -> Tuple[float, np.ndarray, float]:
-    """Compute DAPO asymmetric clipped policy loss + KL penalty and exact d(loss)/d(new_logp).
-
-    Args:
-      new_logp, old_logp, ref_logp, advantages: 1-D arrays of length ``G``.
-
-    Returns:
-      ``(loss, grad_new_logp, clip_fraction)``
-    """
+) -> Tuple[float, Any, float]:
+    """Compute DAPO asymmetric clipped policy loss + KL penalty and exact d(loss)/d(new_logp)."""
+    if np is None:
+        raise RuntimeError("numpy is required for compute_dapo_surrogate_loss_and_dlogp")
     n = float(new_logp.shape[0])
     log_ratio = np.clip(new_logp - old_logp, -10.0, 10.0)
     ratio = np.exp(log_ratio)
@@ -361,15 +596,11 @@ def compute_dapo_surrogate_loss_and_dlogp(
     use_unclipped = surr1 <= surr2
     policy_obj = np.where(use_unclipped, surr1, surr2)
 
-    # Approximate Schulman KL penalty: exp(ref - new) - (ref - new) - 1
     delta_ref = np.clip(ref_logp - new_logp, -10.0, 10.0)
     kl_term = np.exp(delta_ref) - delta_ref - 1.0
 
     loss = float(-np.mean(policy_obj) + kl_beta * np.mean(kl_term))
 
-    # Derivative wrt new_logp:
-    # d(-surr1)/d(new_logp) = -ratio * A (when unclipped), 0 when clipped
-    # d(kl_term)/d(new_logp) = 1 - exp(ref - new)
     d_policy = np.where(use_unclipped, -ratio * advantages, 0.0) / n
     d_kl = kl_beta * (1.0 - np.exp(delta_ref)) / n
     grad_new_logp = d_policy + d_kl
@@ -386,6 +617,8 @@ def run_synthetic_rlvr_smoke_test(
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Run a synthetic forward/backward GRPO/DAPO RLVR smoke test locally."""
+    if np is None:
+        raise RuntimeError("numpy is required for --local-smoke")
     rng = np.random.default_rng(seed)
     actor = SyntheticRecurrentConsumer(
         hidden_dim=hidden_dim,
@@ -397,16 +630,13 @@ def run_synthetic_rlvr_smoke_test(
         max_depth=3,
         seed=seed,
     )
-    # Prompt batch represented by frozen L20 4-stream states repeated across group_size rollouts
     prompt_state = rng.standard_normal((1, DS41_ARCH.hc_streams, hidden_dim))
     group_states = np.repeat(prompt_state, group_size, axis=0)
 
-    # Reference frozen SFT logits
     ref_logits_full, _ = actor.forward_with_cache(group_states, depth=2)
     ref_log_probs_full = ref_logits_full - np.max(ref_logits_full, axis=-1, keepdims=True)
     ref_log_probs_full -= np.log(np.sum(np.exp(ref_log_probs_full), axis=-1, keepdims=True))
 
-    # Preferred "concise & correct" token IDs receive highest length-efficiency reward
     preferred_tokens = {0, 1}
     reward_history: List[float] = []
     grad_norms: List[float] = []
@@ -418,7 +648,6 @@ def run_synthetic_rlvr_smoke_test(
         log_probs = shifted - np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
         probs = np.exp(log_probs)
 
-        # Sample G rollouts (force at least one preferred & one verbose rollout on step 0 for clean test)
         actions = np.array([rng.choice(vocab_size, p=probs[g]) for g in range(group_size)], dtype=np.int64)
         actions[0] = 0
         actions[-1] = vocab_size - 1
@@ -427,17 +656,14 @@ def run_synthetic_rlvr_smoke_test(
         for g in range(group_size):
             a = int(actions[g])
             if a in preferred_tokens:
-                # Correct and concise (under target_budget)
                 rewards[g] = compute_length_efficiency_reward(
                     1.0, tokens=6000, target_budget=8192, lambda_len=1e-4, format_penalty=0.0
                 )
             else:
-                # Verbose or wrong
                 rewards[g] = compute_length_efficiency_reward(
                     0.0, tokens=11000, target_budget=8192, lambda_len=1e-4, format_penalty=0.2
                 )
 
-        # Evaluate expected reward under current policy on preferred_tokens
         expected_preferred_prob = float(np.sum(probs[0, list(preferred_tokens)]))
         reward_history.append(expected_preferred_prob)
 
@@ -448,7 +674,7 @@ def run_synthetic_rlvr_smoke_test(
 
         rows = np.arange(group_size)
         new_logp = log_probs[rows, actions]
-        old_logp = new_logp.copy()  # on-policy step
+        old_logp = new_logp.copy()
         ref_logp = ref_log_probs_full[rows, actions]
 
         _, d_new_logp, _ = compute_dapo_surrogate_loss_and_dlogp(
@@ -461,8 +687,6 @@ def run_synthetic_rlvr_smoke_test(
             kl_beta=0.01,
         )
 
-        # Convert d_loss/d_logp[g, a_g] -> d_loss/d_logits[g, :]
-        # For log_softmax: d(log_p_a)/d(z_j) = 1_{j=a} - p_j
         d_logits = -d_new_logp[:, None] * probs
         d_logits[rows, actions] += d_new_logp
 
@@ -525,38 +749,439 @@ def estimate_rlvr_cost_and_vram(
     image=rlvr_image,
     gpu="H200:8",
     cpu=64.0,
-    memory=524288,
+    memory=524288,  # 512 GiB host RAM for 196B Engram CPU offload + verifier subprocesses
     timeout=24 * 3600,
     volumes={
         WEIGHTS_MOUNT_PATH: weights_volume,
+        L20_CACHE_MOUNT_PATH: l20_cache_volume,
         CHECKPOINTS_MOUNT_PATH: checkpoints_volume,
     },
     secrets=[hf_secret],
 )
 def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False) -> Dict[str, Any]:
-    """Modal 8x H200 GRPO/DAPO RLVR entrypoint (strictly gated on tier2_approved)."""
+    """Modal 4x–8x H200 GRPO/DAPO RLVR training loop (strictly gated on tier2_approved).
+
+    Loads frozen DeepSeek-V4.1-Flash-1017 with quantized FP8+MXFP4 weights and Engram
+    CPU offload, initializes actor + frozen SFT reference adapter, executes verifiable
+    Python unit-test & JSON/tool-schema rollouts with length-efficiency reward shaping,
+    applies DAPO asymmetric clipped policy updates + Schulman KL penalty, and exports
+    resumable checkpoints + canonical ``vllm_loop`` / ``flare/packager`` adapters to
+    ``/vol/checkpoints/<run_name>/adapter/``.
+    """
     if not tier2_approved:
         raise PermissionError("Refusing Tier 2 RLVR execution without tier2_approved=True.")
-    import torch  # imported inside Modal GPU container
 
-    raise NotImplementedError(
-        f"Connect GRPO/DAPO rollout engine after Gate 1 approval (torch={torch.__version__}, "
-        f"steps={config_dict['max_steps']}, group_size={config_dict['group_size']})."
+    import torch
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint as grad_ckpt
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    run_name = str(config_dict.get("run_name") or "rlvr_tier2")
+    max_steps = int(config_dict.get("max_steps", 1200))
+    checkpoint_every = int(config_dict.get("checkpoint_every", 100))
+    group_size = int(config_dict.get("group_size", 8))
+    max_new_tokens = int(config_dict.get("max_new_tokens", 1024))
+    lora_rank = int(config_dict.get("lora_rank", 96))
+    lora_alpha = float(lora_rank * 2)
+    router_lora_rank = int(config_dict.get("router_lora_rank", 48))
+    loop_depth = int(config_dict.get("loop_depth", 2))
+    lr = float(config_dict.get("learning_rate", 5e-6))
+    clip_eps_low = float(config_dict.get("clip_eps_low", 0.20))
+    clip_eps_high = float(config_dict.get("clip_eps_high", 0.28))
+    kl_beta = float(config_dict.get("kl_beta", 0.01))
+    dynamic_sampling = bool(config_dict.get("dynamic_sampling", True))
+    target_budget = int(config_dict.get("target_budget", 8192))
+    lambda_len = float(config_dict.get("lambda_len", 1e-4))
+    lambda_format = float(config_dict.get("lambda_format", 0.25))
+    temperature = float(config_dict.get("temperature", 1.0))
+    use_grad_ckpt = bool(config_dict.get("gradient_checkpointing", True))
+    seed = int(config_dict.get("seed", 42))
+    init_adapter_path = config_dict.get("init_adapter_path")
+    tasks_file = config_dict.get("tasks_file")
+
+    torch.manual_seed(seed)
+    py_rng = random.Random(seed)
+
+    base_dir = Path(WEIGHTS_MOUNT_PATH) / "base" / BASE_MODEL_REVISION
+    run_dir = Path(CHECKPOINTS_MOUNT_PATH) / run_name
+    final_adapter_dir = run_dir / "adapter"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if not base_dir.exists():
+        raise FileNotFoundError(f"Staged base weights missing at {base_dir}. Run modal/volume_stage.py first.")
+
+    tasks = load_verifiable_rlvr_tasks(
+        tasks_file=Path(tasks_file) if tasks_file else None,
+        hf_token=os.environ.get(HF_TOKEN_ENV_VAR),
     )
+
+    num_devices = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
+    devices = [f"cuda:{i}" for i in range(num_devices)] if torch.cuda.is_available() else ["cpu"]
+    compute_dtype = torch.bfloat16
+
+    tokenizer = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id or 0
+    model_cfg = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
+    hidden_size = int(getattr(model_cfg, "hidden_size", DS41_ARCH.hidden_size))
+    weight_map = load_safetensors_weight_map(base_dir)
+
+    with torch.device("meta"):
+        skeleton = AutoModelForCausalLM.from_config(model_cfg, trust_remote_code=True)
+    backbone = getattr(skeleton, "model", skeleton)
+    embed_tokens = backbone.embed_tokens
+    layers = backbone.layers
+    final_norm = getattr(backbone, "norm", None)
+    lm_head = getattr(skeleton, "lm_head", None)
+    rotary_emb = getattr(backbone, "rotary_emb", None)
+
+    num_layers = len(layers)
+    layer_device: Dict[int, str] = {}
+    for l_idx in range(num_layers):
+        dev = devices[(l_idx * len(devices)) // max(1, num_layers)]
+        layer_device[l_idx] = dev
+        materialize_module_from_safetensors(
+            layers[l_idx],
+            f"model.layers.{l_idx}.",
+            weight_map,
+            device=dev,
+            dtype=compute_dtype,
+            keep_quantized_frozen=True,
+            engram_cpu_offload=True,
+        )
+        for p in layers[l_idx].parameters():
+            p.requires_grad_(False)
+
+    materialize_module_from_safetensors(
+        embed_tokens, "model.embed_tokens.", weight_map, device=devices[0], dtype=compute_dtype, keep_quantized_frozen=True, engram_cpu_offload=True
+    )
+    for p in embed_tokens.parameters():
+        p.requires_grad_(False)
+
+    head_device = devices[-1]
+    if final_norm is not None:
+        materialize_module_from_safetensors(
+            final_norm, "model.norm.", weight_map, device=head_device, dtype=compute_dtype, keep_quantized_frozen=False, engram_cpu_offload=False
+        )
+        for p in final_norm.parameters():
+            p.requires_grad_(False)
+    if lm_head is not None:
+        materialize_module_from_safetensors(
+            lm_head, "lm_head.", weight_map, device=head_device, dtype=compute_dtype, keep_quantized_frozen=True, engram_cpu_offload=False
+        )
+        for p in lm_head.parameters():
+            p.requires_grad_(False)
+    if rotary_emb is not None:
+        materialize_module_from_safetensors(
+            rotary_emb, "model.rotary_emb.", weight_map, device=devices[0], dtype=compute_dtype, keep_quantized_frozen=False, engram_cpu_offload=False
+        )
+        for p in rotary_emb.parameters():
+            p.requires_grad_(False)
+
+    consumer_start = min(DS41_ARCH.consumer_start, num_layers - 1)
+    consumer_end = min(DS41_ARCH.consumer_end, num_layers - 1)
+
+    controller = build_torch_loop_adapter_suite(
+        layers=layers,
+        layer_device_map=layer_device,
+        hidden_size=hidden_size,
+        n_streams=DS41_ARCH.hc_streams,
+        num_routed_experts=DS41_ARCH.num_routed_experts,
+        core_start=DS41_ARCH.loop_core_start,
+        core_end=min(DS41_ARCH.loop_core_end, consumer_end),
+        coda_start=DS41_ARCH.coda_start,
+        coda_end=consumer_end,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        max_depth=max(3, loop_depth),
+        pass_conditioned_core=True,
+        pass_conditioned_router=router_lora_rank > 0,
+        router_lora_rank=router_lora_rank,
+        router_lora_alpha=float(router_lora_rank),
+        pass_step_embeddings=True,
+        dtype=compute_dtype,
+    )
+
+    if init_adapter_path:
+        init_dir = Path(str(init_adapter_path))
+        if not init_dir.exists():
+            raise FileNotFoundError(f"RLVR --init-adapter-path not found: {init_dir}")
+        controller.load_from_adapter_dir(init_dir)
+
+    # Frozen SFT reference snapshot for Schulman KL penalty
+    ref_state_cpu = {k: v.detach().cpu().clone() for k, v in controller.state_dict().items()}
+
+    trainable_params = [p for p in controller.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.01)
+
+    start_step = 0
+    existing_ckpts = sorted(p for p in run_dir.glob("step_*") if p.is_dir())
+    if existing_ckpts:
+        latest = existing_ckpts[-1]
+        state_pt = latest / "trainer_state.pt"
+        if state_pt.exists():
+            st = torch.load(str(state_pt), map_location="cpu", weights_only=False)
+            if "controller" in st:
+                controller.load_state_dict(st["controller"], strict=False)
+            if "optimizer" in st:
+                optimizer.load_state_dict(st["optimizer"])
+            start_step = int(st.get("step", 0))
+
+    layer_sig_flags: Dict[int, Tuple[bool, bool]] = {}
+    for l_idx in range(num_layers):
+        params = inspect.signature(layers[l_idx].forward).parameters
+        var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        layer_sig_flags[l_idx] = (
+            var_kw or "position_embeddings" in params,
+            var_kw or "input_ids" in params,
+        )
+
+    def _run_layers(
+        h_in: torch.Tensor,
+        start_l: int,
+        end_l: int,
+        *,
+        ids_ref: Optional[torch.Tensor] = None,
+        ckpt: bool = False,
+    ) -> torch.Tensor:
+        h = h_in
+        bsz, seq_l = h.shape[0], h.shape[1]
+        for l_idx in range(start_l, end_l + 1):
+            dev = layer_device[l_idx]
+            h = h.to(device=dev, dtype=compute_dtype)
+            pos_ids = torch.arange(seq_l, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+            causal = torch.triu(
+                torch.full((seq_l, seq_l), float("-inf"), device=dev, dtype=compute_dtype),
+                diagonal=1,
+            ).unsqueeze(0).unsqueeze(0)
+            accepts_pe, accepts_ids = layer_sig_flags[l_idx]
+            pos_emb = None
+            if rotary_emb is not None and accepts_pe:
+                rot_dev = next(rotary_emb.parameters(), torch.empty(0, device=dev)).device
+                pe = rotary_emb(h.detach().to(rot_dev), pos_ids.to(rot_dev))
+                pos_emb = tuple(t.to(dev) for t in pe) if isinstance(pe, tuple) else pe.to(dev)
+            ids_dev = ids_ref.to(device=dev) if (ids_ref is not None and accepts_ids) else None
+
+            def _call(x_arg: torch.Tensor, _l: int = l_idx, _m: torch.Tensor = causal, _p: torch.Tensor = pos_ids, _pe: Any = pos_emb, _ids: Any = ids_dev) -> torch.Tensor:
+                kw: Dict[str, Any] = {"attention_mask": _m, "position_ids": _p, "use_cache": False}
+                if _pe is not None:
+                    kw["position_embeddings"] = _pe
+                if _ids is not None:
+                    kw["input_ids"] = _ids
+                try:
+                    out = layers[_l](x_arg, **kw)
+                except TypeError:
+                    kw.pop("input_ids", None)
+                    kw.pop("position_embeddings", None)
+                    out = layers[_l](x_arg, **kw)
+                return out[0] if isinstance(out, tuple) else out
+
+            if ckpt and h.requires_grad:
+                h = grad_ckpt(_call, h, use_reentrant=False)
+            else:
+                h = _call(h)
+        return h
+
+    def _forward_looped_logits(input_ids: torch.Tensor, *, depth: int, with_grad: bool) -> torch.Tensor:
+        with torch.no_grad():
+            h = embed_tokens(input_ids.to(device=devices[0])).to(dtype=compute_dtype)
+            controller.set_mode(core=False, coda=False, pass_idx=0)
+            h = _run_layers(h, 0, min(DS41_ARCH.loop_core_start - 1, consumer_end), ids_ref=input_ids, ckpt=False)
+        anchor = h.detach()
+        h = anchor.clone().requires_grad_(with_grad)
+        controller.set_mode(core=True, coda=False, pass_idx=0)
+        h = _run_layers(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end), ckpt=with_grad and use_grad_ckpt)
+        for p in range(1, depth):
+            h = controller.entry_gate(anchor.to(h.device), h, pass_idx=p)
+            controller.set_mode(core=True, coda=False, pass_idx=p)
+            h = _run_layers(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end), ckpt=with_grad and use_grad_ckpt)
+        controller.set_mode(core=False, coda=True, pass_idx=0)
+        h = _run_layers(h, DS41_ARCH.coda_start, consumer_end, ckpt=with_grad and use_grad_ckpt)
+        h = h.to(device=head_device, dtype=compute_dtype)
+        if final_norm is not None:
+            h = final_norm(h)
+        return lm_head(h) if lm_head is not None else h
+
+    def _sequence_completion_logp(full_ids: torch.Tensor, prompt_len: int, *, with_grad: bool) -> torch.Tensor:
+        ctx = torch.enable_grad() if with_grad else torch.no_grad()
+        with ctx:
+            logits = _forward_looped_logits(full_ids, depth=loop_depth, with_grad=with_grad)
+            comp_logits = logits[0, prompt_len - 1 : -1].float()
+            comp_targets = full_ids[0, prompt_len:].to(device=comp_logits.device, dtype=torch.long)
+            log_probs = F.log_softmax(comp_logits, dim=-1)
+            tok_lp = log_probs.gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)
+            return tok_lp.mean()
+
+    def _sample_rollout(prompt_ids: torch.Tensor) -> Tuple[torch.Tensor, float]:
+        cur = prompt_ids.clone()
+        eos_id = tokenizer.eos_token_id
+        sum_lp = 0.0
+        gen_count = 0
+        with torch.no_grad():
+            for _ in range(max_new_tokens):
+                logits = _forward_looped_logits(cur, depth=loop_depth, with_grad=False)
+                next_logits = logits[0, -1].float() / max(1e-5, temperature)
+                log_p = F.log_softmax(next_logits, dim=-1)
+                probs = log_p.exp()
+                next_tok = torch.multinomial(probs, num_samples=1)
+                sum_lp += float(log_p[next_tok].item())
+                gen_count += 1
+                cur = torch.cat([cur, next_tok.view(1, 1).to(cur.device)], dim=1)
+                if eos_id is not None and int(next_tok.item()) == int(eos_id):
+                    break
+        return cur, sum_lp / max(1, gen_count)
+
+    reward_history: List[float] = []
+    pass_rate_history: List[float] = []
+    skipped_groups = 0
+    checkpoints_written: List[str] = []
+    adapter_id = f"ds41-{run_name}"
+
+    try:
+        for step in range(start_step, max_steps):
+            task = tasks[(step + py_rng.randint(0, len(tasks) - 1)) % len(tasks)]
+            prompt_ids = tokenizer(task["prompt"], return_tensors="pt", truncation=True, max_length=2048)["input_ids"]
+            prompt_len = int(prompt_ids.shape[1])
+
+            controller.eval()
+            rollouts: List[Tuple[torch.Tensor, float, Dict[str, Any]]] = []
+            for _g in range(group_size):
+                full_ids, old_lp = _sample_rollout(prompt_ids)
+                comp_ids = full_ids[0, prompt_len:]
+                resp_text = tokenizer.decode(comp_ids, skip_special_tokens=True)
+                grade = grade_rlvr_rollout(
+                    task,
+                    resp_text,
+                    num_tokens=int(comp_ids.numel()),
+                    target_budget=target_budget,
+                    lambda_len=lambda_len,
+                    lambda_format=lambda_format,
+                )
+                rollouts.append((full_ids, old_lp, grade))
+
+            rewards_list = [r[2]["reward"] for r in rollouts]
+            reward_history.append(sum(rewards_list) / len(rewards_list))
+            pass_rate_history.append(sum(1.0 for r in rollouts if r[2]["passed"]) / len(rollouts))
+
+            advs, skipped = compute_grpo_dapo_advantages(rewards_list, dynamic_sampling=dynamic_sampling)
+            if skipped:
+                skipped_groups += 1
+                continue
+
+            # Compute frozen SFT reference logprobs by temporarily swapping ref weights
+            actor_snapshot = {k: v.detach().cpu().clone() for k, v in controller.state_dict().items()}
+            controller.load_state_dict(ref_state_cpu, strict=False)
+            ref_lps: List[float] = []
+            with torch.no_grad():
+                for full_ids, _, _ in rollouts:
+                    ref_lps.append(float(_sequence_completion_logp(full_ids, prompt_len, with_grad=False).item()))
+            controller.load_state_dict(actor_snapshot, strict=False)
+
+            # Active actor DAPO asymmetric clipped surrogate update + Schulman KL
+            controller.train()
+            optimizer.zero_grad(set_to_none=True)
+            for g_idx, (full_ids, old_lp_val, _) in enumerate(rollouts):
+                adv_val = float(advs[g_idx])
+                if abs(adv_val) < 1e-8 and kl_beta == 0.0:
+                    continue
+                new_lp = _sequence_completion_logp(full_ids, prompt_len, with_grad=True)
+                old_lp_t = torch.tensor(old_lp_val, device=new_lp.device, dtype=torch.float32)
+                ref_lp_t = torch.tensor(ref_lps[g_idx], device=new_lp.device, dtype=torch.float32)
+                adv_t = torch.tensor(adv_val, device=new_lp.device, dtype=torch.float32)
+
+                log_ratio = torch.clamp(new_lp - old_lp_t, -10.0, 10.0)
+                ratio = torch.exp(log_ratio)
+                clipped = torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high)
+                policy_obj = torch.minimum(ratio * adv_t, clipped * adv_t)
+
+                delta_ref = torch.clamp(ref_lp_t - new_lp, -10.0, 10.0)
+                kl_term = torch.exp(delta_ref) - delta_ref - 1.0
+                aux_loss = controller.pop_router_aux_loss(str(new_lp.device))
+
+                loss_g = (-policy_obj + kl_beta * kl_term + 0.01 * aux_loss) / float(group_size)
+                loss_g.backward()
+
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+            optimizer.step()
+
+            if checkpoint_every > 0 and ((step + 1) % checkpoint_every == 0):
+                step_dir = run_dir / f"step_{step + 1:06d}"
+                step_dir.mkdir(parents=True, exist_ok=True)
+                controller.export_checkpoint(
+                    step_dir / "adapter",
+                    adapter_id=f"{adapter_id}-step{step + 1}",
+                    default_loop_depth=loop_depth,
+                    extra_metadata={
+                        "step": step + 1,
+                        "mean_reward": reward_history[-1],
+                        "pass_rate": pass_rate_history[-1],
+                    },
+                )
+                torch.save(
+                    {
+                        "step": step + 1,
+                        "controller": {k: v.detach().cpu() for k, v in controller.state_dict().items()},
+                        "optimizer": optimizer.state_dict(),
+                    },
+                    str(step_dir / "trainer_state.pt"),
+                )
+                checkpoints_volume.commit()
+                checkpoints_written.append(str(step_dir))
+
+        export_report = controller.export_checkpoint(
+            final_adapter_dir,
+            adapter_id=adapter_id,
+            default_loop_depth=loop_depth,
+            extra_metadata={
+                "steps_completed": max_steps,
+                "mean_reward_final": round(reward_history[-1], 6) if reward_history else None,
+                "mean_pass_rate": round(sum(pass_rate_history) / max(1, len(pass_rate_history)), 4),
+            },
+        )
+        metrics: Dict[str, Any] = {
+            "status": "ok",
+            "tier": 2,
+            "run_name": run_name,
+            "adapter_id": adapter_id,
+            "adapter_dir": str(final_adapter_dir),
+            "steps_completed": max_steps,
+            "resumed_from_step": start_step,
+            "skipped_zero_var_groups": skipped_groups,
+            "mean_reward_initial": round(reward_history[0], 6) if reward_history else None,
+            "mean_reward_final": round(reward_history[-1], 6) if reward_history else None,
+            "checkpoints_written": checkpoints_written,
+            "export_report": export_report,
+            "eval_command": (
+                f"DS41_ALLOW_PAID_MODAL=1 modal run modal/eval_runner.py "
+                f"--profile vllm_loop --loop-depth {loop_depth} --adapter-path {final_adapter_dir} --gpu B200"
+            ),
+        }
+        assert_no_secrets(metrics, context="rlvr_metrics")
+        (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        checkpoints_volume.commit()
+        return metrics
+    finally:
+        controller.remove_hooks()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Tier 2 GRPO/DAPO RLVR trainer with unit-test, JSON/tool, and length-efficiency rewards."
     )
+    parser.add_argument("--run-name", default="rlvr_tier2")
     parser.add_argument("--gpu", default="H200", choices=("H200", "B200"))
     parser.add_argument("--num-gpus", type=int, default=8, choices=(4, 8))
     parser.add_argument("--max-steps", type=int, default=1200)
+    parser.add_argument("--checkpoint-every", type=int, default=100)
     parser.add_argument("--group-size", type=int, default=8)
     parser.add_argument("--lora-rank", type=int, default=96)
     parser.add_argument("--target-budget", type=int, default=8192)
     parser.add_argument("--lambda-len", type=float, default=1e-4)
     parser.add_argument("--lambda-format", type=float, default=0.25)
+    parser.add_argument("--init-adapter-path", default=None, help="Initial SFT adapter dir (e.g. /vol/checkpoints/sft_tier2/adapter).")
+    parser.add_argument("--tasks-file", default=None, help="Optional JSONL file of verifiable Python/JSON RLVR tasks.")
     parser.add_argument("--prior-tier-spend-usd", type=float, default=0.0)
     parser.add_argument("--max-budget-usd", type=float, default=None)
     parser.add_argument(
@@ -570,20 +1195,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) -> int:
     args = parse_args(argv)
     if args.max_steps < 1:
         raise ValueError(f"--max-steps must be >= 1, got {args.max_steps}")
 
     cfg = RLVRTrainConfig(
+        run_name=args.run_name,
         gpu_type=args.gpu,
         num_gpus=args.num_gpus,
         max_steps=args.max_steps,
+        checkpoint_every=args.checkpoint_every,
         group_size=args.group_size,
         lora_rank=args.lora_rank,
         target_budget=args.target_budget,
         lambda_len=args.lambda_len,
         lambda_format=args.lambda_format,
+        init_adapter_path=args.init_adapter_path,
+        tasks_file=args.tasks_file,
     )
     estimate, vram, param_info = estimate_rlvr_cost_and_vram(
         cfg,
@@ -597,8 +1226,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     enforce_vram_budget(vram)
 
+    export_adapter_path = f"{CHECKPOINTS_MOUNT_PATH}/{cfg.run_name}/adapter"
     payload: Dict[str, Any] = {
         "app": app.name,
+        "run_name": cfg.run_name,
+        "export_adapter_path": export_adapter_path,
         "base_repo": BASE_MODEL_REPO,
         "base_revision": BASE_MODEL_REVISION,
         "tier2_approved": args.tier2_approved,
@@ -638,6 +1270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"  Reward Formula    : R = R_correctness - {cfg.lambda_len}*max(0, tok-{cfg.target_budget}) "
             f"- {cfg.lambda_format}*format_penalty"
         )
+        print(f"  Export Adapter Dir: {export_adapter_path} (vllm_loop + flare/packager compatible)")
         print(f"  Tier 2 Gate Flag  : --tier2-approved={args.tier2_approved}")
 
     if args.dry_run:
@@ -649,9 +1282,78 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"approval and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
-    res = train_rlvr_remote.remote(asdict(cfg), tier2_approved=args.tier2_approved)
+    gpu_spec = f"{cfg.gpu_type}:{cfg.num_gpus}"
+    run_ctx = contextlib.nullcontext() if in_modal_run else app.run()
+    with run_ctx:
+        remote_fn = train_rlvr_remote.with_options(gpu=gpu_spec)
+        res = remote_fn.remote(asdict(cfg), tier2_approved=args.tier2_approved)
     print(json.dumps(res, indent=2))
     return 0
+
+
+@app.local_entrypoint()
+def modal_entrypoint(
+    run_name: str = "rlvr_tier2",
+    gpu: str = "H200",
+    num_gpus: int = 8,
+    max_steps: int = 1200,
+    checkpoint_every: int = 100,
+    group_size: int = 8,
+    lora_rank: int = 96,
+    target_budget: int = 8192,
+    lambda_len: float = 1e-4,
+    lambda_format: float = 0.25,
+    init_adapter_path: str = "",
+    tasks_file: str = "",
+    prior_tier_spend_usd: float = 0.0,
+    max_budget_usd: float = 0.0,
+    tier2_approved: bool = False,
+    dry_run: bool = False,
+    local_smoke: bool = False,
+    json_output: bool = False,
+) -> None:
+    """Modal CLI entrypoint (`modal run modal/train_rlvr.py ...`)."""
+    argv: List[str] = [
+        "--run-name",
+        run_name,
+        "--gpu",
+        gpu,
+        "--num-gpus",
+        str(num_gpus),
+        "--max-steps",
+        str(max_steps),
+        "--checkpoint-every",
+        str(checkpoint_every),
+        "--group-size",
+        str(group_size),
+        "--lora-rank",
+        str(lora_rank),
+        "--target-budget",
+        str(target_budget),
+        "--lambda-len",
+        str(lambda_len),
+        "--lambda-format",
+        str(lambda_format),
+        "--prior-tier-spend-usd",
+        str(prior_tier_spend_usd),
+    ]
+    if init_adapter_path:
+        argv.extend(["--init-adapter-path", init_adapter_path])
+    if tasks_file:
+        argv.extend(["--tasks-file", tasks_file])
+    if max_budget_usd > 0.0:
+        argv.extend(["--max-budget-usd", str(max_budget_usd)])
+    if tier2_approved:
+        argv.append("--tier2-approved")
+    if dry_run:
+        argv.append("--dry-run")
+    if local_smoke:
+        argv.append("--local-smoke")
+    if json_output:
+        argv.append("--json")
+    rc = main(argv, in_modal_run=True)
+    if rc != 0:
+        raise SystemExit(rc)
 
 
 if __name__ == "__main__":
