@@ -647,6 +647,9 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
         end_l: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h, pre, skv, ik, sel, cand = h_in, pre_in, skv_in, ik_in, sel_in, cand_in
+        captured_core = bool(controller.active_core)
+        captured_coda = bool(controller.active_coda)
+        captured_pass = int(controller.active_pass_idx)
         for l_idx in range(start_l, end_l + 1):
             if l_idx not in layers:
                 continue
@@ -667,7 +670,12 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                 x_sel: torch.Tensor,
                 x_cand: torch.Tensor,
                 _mod: Any = layer_mod,
+                _core: bool = captured_core,
+                _coda: bool = captured_coda,
+                _pass: int = captured_pass,
             ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                # Restore exact forward pass mode during both forward and grad_ckpt backward recomputation.
+                controller.set_mode(core=_core, coda=_coda, pass_idx=_pass)
                 return _mod(x_h, x_pre, x_skv, x_ik, x_sel, x_cand, select_index=True)
 
             if use_grad_ckpt and h.requires_grad:

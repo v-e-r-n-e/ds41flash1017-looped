@@ -944,6 +944,9 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
                 eng_rows = engram_bank.gather_torch(l_idx, hashes_np, device=dev, dtype=compute_dtype)
 
             layer_mod = layers[l_idx]
+            captured_core = bool(controller.active_core)
+            captured_coda = bool(controller.active_coda)
+            captured_pass = int(controller.active_pass_idx)
 
             def _call(
                 x_h: torch.Tensor,
@@ -954,7 +957,11 @@ def train_rlvr_remote(config_dict: Dict[str, Any], tier2_approved: bool = False)
                 x_cand: torch.Tensor,
                 _mod: Any = layer_mod,
                 _eng: Any = eng_rows,
+                _core: bool = captured_core,
+                _coda: bool = captured_coda,
+                _pass: int = captured_pass,
             ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                controller.set_mode(core=_core, coda=_coda, pass_idx=_pass)
                 return _mod(x_h, x_pre, x_skv, x_ik, x_sel, x_cand, engram_rows=_eng, select_index=True)
 
             if ckpt and h.requires_grad:
