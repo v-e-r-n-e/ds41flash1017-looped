@@ -50,8 +50,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, ``cost``, and ``weights_io`` without colliding with third-party ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, ``weights_io``, and ``dsv41_model`` safely."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -77,10 +77,11 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
         importlib.import_module(f"{pkg}.config"),
         importlib.import_module(f"{pkg}.cost"),
         importlib.import_module(f"{pkg}.weights_io"),
+        importlib.import_module(f"{pkg}.dsv41_model"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod, _weights_io_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _weights_io_mod, _dsv41_mod = _import_local_modal_submodules()
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -111,9 +112,17 @@ estimate_job_cost = _cost_mod.estimate_job_cost
 estimate_vram_budget = _cost_mod.estimate_vram_budget
 format_preflight_banner = _cost_mod.format_preflight_banner
 
+RawSafetensorsIndex = _weights_io_mod.RawSafetensorsIndex
 apply_workspace_entry_gate_torch = _weights_io_mod.apply_workspace_entry_gate_torch
 load_safetensors_weight_map = _weights_io_mod.load_safetensors_weight_map
 materialize_module_from_safetensors = _weights_io_mod.materialize_module_from_safetensors
+
+attach_dsv41_lora_hooks = _dsv41_mod.attach_dsv41_lora_hooks
+build_dsv41_head_norm_torch = _dsv41_mod.build_dsv41_head_norm_torch
+dsv41_empty_kv_state_torch = _dsv41_mod.dsv41_empty_kv_state_torch
+dsv41_final_collapse_torch = _dsv41_mod.dsv41_final_collapse_torch
+load_dsv41_config = _dsv41_mod.load_dsv41_config
+load_dsv41_layer_torch = _dsv41_mod.load_dsv41_layer_torch
 
 app = modal_sdk.App("ds41-distill-mtp")
 
@@ -124,7 +133,7 @@ distill_image = (
     .entrypoint([])
     .uv_pip_install(
         "torch>=2.6.0",
-        "transformers>=4.51.0",
+        "tokenizers>=0.20.0",
         "safetensors>=0.4.5",
         "datasets>=3.0.0",
         "huggingface_hub[hf_xet]>=1.0.0",
@@ -748,7 +757,6 @@ def extract_mtp_teacher_logits_remote(
     import torch
     from safetensors.torch import load_file as load_safetensors
     from safetensors.torch import save_file as save_safetensors
-    from transformers import AutoConfig, AutoModelForCausalLM
 
     paths = resolve_mtp_paths(adapter_variant)
     base_dir = paths["base_dir"]
@@ -794,9 +802,13 @@ def extract_mtp_teacher_logits_remote(
     loop_cfg: Dict[str, Any] = {}
     if (adapter_dir / "loop.json").exists():
         loop_cfg = json.loads((adapter_dir / "loop.json").read_text(encoding="utf-8"))
-    lora_rank = float(loop_cfg.get("lora_rank", 16))
-    lora_alpha = float(loop_cfg.get("lora_alpha", 32.0))
-    lora_scale = lora_alpha / max(1.0, lora_rank)
+    if "lora_scale" in loop_cfg:
+        lora_scale = float(loop_cfg["lora_scale"])
+    else:
+        lora_rank = float(loop_cfg.get("lora_rank", loop_cfg.get("core_lora_rank", 16)))
+        lora_alpha = float(loop_cfg.get("lora_alpha", loop_cfg.get("core_lora_alpha", 32.0)))
+        lora_scale = lora_alpha / max(1.0, lora_rank)
+    delta_rms_match = bool(loop_cfg.get("delta_rms_match", False))
     entry_tensors = (
         load_safetensors(str(adapter_dir / "entry.safetensors"), device="cpu")
         if (adapter_dir / "entry.safetensors").exists()
@@ -805,58 +817,49 @@ def extract_mtp_teacher_logits_remote(
     core_lora_tensors = _load_safetensors_dir(adapter_dir / "core")
     coda_lora_tensors = _load_safetensors_dir(adapter_dir / "coda")
 
-    # Build meta skeleton & materialize ONLY consumer layers L21..L39 + norm + lm_head across 4x H200
+    # Direct JSON config + native DeepSeek-V4.1 consumer layers L21..L39 (NEVER calls AutoConfig!)
     num_devices = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
     devices = [f"cuda:{i}" for i in range(num_devices)] if torch.cuda.is_available() else ["cpu"]
     compute_dtype = torch.bfloat16
 
-    model_cfg = AutoConfig.from_pretrained(str(base_dir), trust_remote_code=True, local_files_only=True)
-    weight_map = load_safetensors_weight_map(base_dir)
+    model_cfg = load_dsv41_config(base_dir)
+    raw_index = RawSafetensorsIndex(base_dir, max_cached_shards=2)
 
-    with torch.device("meta"):
-        skeleton = AutoModelForCausalLM.from_config(model_cfg, trust_remote_code=True)
-    backbone = getattr(skeleton, "model", skeleton)
-    layers = backbone.layers
-    final_norm = getattr(backbone, "norm", None)
-    lm_head = getattr(skeleton, "lm_head", None)
-    rotary_emb = getattr(backbone, "rotary_emb", None)
-
-    consumer_start = min(DS41_ARCH.consumer_start, len(layers) - 1)
-    consumer_end = min(DS41_ARCH.consumer_end, len(layers) - 1)
+    consumer_start = min(DS41_ARCH.consumer_start, model_cfg.num_hidden_layers - 1)
+    consumer_end = min(DS41_ARCH.consumer_end, model_cfg.num_hidden_layers - 1)
     consumer_indices = list(range(consumer_start, consumer_end + 1))
 
-    def _load_prefix(module: Any, prefix: str, target_dev: str) -> None:
-        materialize_module_from_safetensors(
-            module,
-            prefix,
-            weight_map,
-            device=target_dev,
-            dtype=compute_dtype,
-            keep_quantized_frozen=True,
-            engram_cpu_offload=False,
-        )
-
+    layers: Dict[int, Any] = {}
     layer_device: Dict[int, str] = {}
-    for pos, layer_idx in enumerate(consumer_indices):
-        dev = devices[(pos * len(devices)) // max(1, len(consumer_indices))]
-        layer_device[layer_idx] = dev
-        _load_prefix(layers[layer_idx], f"model.layers.{layer_idx}.", dev)
+    try:
+        for pos, layer_idx in enumerate(consumer_indices):
+            dev = devices[(pos * len(devices)) // max(1, len(consumer_indices))]
+            layer_device[layer_idx] = dev
+            layer_mod, _ = load_dsv41_layer_torch(
+                raw_index,
+                layer_idx,
+                model_cfg,
+                device=dev,
+                dtype=compute_dtype,
+            )
+            layers[layer_idx] = layer_mod
+            for p in layer_mod.parameters():
+                p.requires_grad_(False)
 
-    head_device = devices[-1]
-    if final_norm is not None:
-        _load_prefix(final_norm, "model.norm.", head_device)
-    if lm_head is not None:
-        _load_prefix(lm_head, "lm_head.", head_device)
-    if rotary_emb is not None:
-        _load_prefix(rotary_emb, "model.rotary_emb.", devices[0])
+        head_device = devices[-1]
+        final_norm_w, lm_head = build_dsv41_head_norm_torch(
+            raw_index, device=head_device, dtype=compute_dtype
+        )
+    finally:
+        raw_index.close()
 
     # Attach Coda LoRA hooks permanently for L36..L39 when loop_depth > 1
     coda_hooks: List[Any] = []
     if loop_depth > 1:
         for l_idx in range(DS41_ARCH.coda_start, consumer_end + 1):
-            if l_idx in layer_device:
+            if l_idx in layers:
                 coda_hooks.extend(
-                    _apply_lora_deltas_for_layer(
+                    attach_dsv41_lora_hooks(
                         layers[l_idx],
                         l_idx,
                         coda_lora_tensors,
@@ -866,35 +869,31 @@ def extract_mtp_teacher_logits_remote(
                     )
                 )
 
-    def _run_layer_range(h_in: Any, start_idx: int, end_idx: int) -> Any:
-        h = h_in
-        bsz, seq_len = h.shape[0], h.shape[1]
+    def _run_layer_range(
+        h_in: Any,
+        pre_in: Any,
+        skv_in: Any,
+        ik_in: Any,
+        sel_in: Any,
+        cand_in: Any,
+        start_idx: int,
+        end_idx: int,
+    ) -> Tuple[Any, Any, Any, Any, Any, Any]:
+        h, pre, skv, ik, sel, cand = h_in, pre_in, skv_in, ik_in, sel_in, cand_in
         for l_idx in range(start_idx, end_idx + 1):
-            if l_idx not in layer_device:
+            if l_idx not in layers:
                 continue
             dev = layer_device[l_idx]
             h = h.to(device=dev, dtype=compute_dtype, non_blocking=True)
-            pos_ids = torch.arange(seq_len, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
-            causal = torch.triu(
-                torch.full((seq_len, seq_len), float("-inf"), device=dev, dtype=compute_dtype),
-                diagonal=1,
-            ).unsqueeze(0).unsqueeze(0)
-            kwargs: Dict[str, Any] = {
-                "attention_mask": causal,
-                "position_ids": pos_ids,
-                "use_cache": False,
-            }
-            if rotary_emb is not None:
-                rot_dev = next(rotary_emb.parameters(), torch.empty(0, device=dev)).device
-                pos_emb = rotary_emb(h.to(rot_dev), pos_ids.to(rot_dev))
-                kwargs["position_embeddings"] = tuple(t.to(dev) for t in pos_emb) if isinstance(pos_emb, tuple) else pos_emb.to(dev)
-            try:
-                out = layers[l_idx](h, **kwargs)
-            except TypeError:
-                kwargs.pop("position_embeddings", None)
-                out = layers[l_idx](h, **kwargs)
-            h = out[0] if isinstance(out, tuple) else out
-        return h
+            pre = pre.to(device=dev, dtype=torch.float32, non_blocking=True)
+            skv = skv.to(device=dev, dtype=compute_dtype, non_blocking=True)
+            ik = ik.to(device=dev, dtype=compute_dtype, non_blocking=True)
+            sel = sel.to(device=dev, dtype=torch.int32, non_blocking=True)
+            cand = cand.to(device=dev, dtype=torch.uint8, non_blocking=True)
+            h, pre, skv, ik, sel, cand = layers[l_idx](
+                h, pre, skv, ik, sel, cand, select_index=True
+            )
+        return h, pre, skv, ik, sel, cand
 
     extracted_this_run = 0
     skipped_verified = 0
@@ -925,11 +924,21 @@ def extract_mtp_teacher_logits_remote(
                 l20_states = loaded["l20_states"].to(dtype=compute_dtype)
                 input_ids = loaded["input_ids"].to(dtype=torch.int32)
                 sample_offsets = loaded["sample_offsets"].to(dtype=torch.int64)
+                l20_pre_all = loaded.get("l20_pre")
+                l20_skv_all = loaded.get("l20_shared_kv")
+                l20_ik_all = loaded.get("l20_index_keys")
+                l20_sel_all = loaded.get("l20_selected")
+                l20_cand_all = loaded.get("l20_candidates")
             else:
                 npz = np.load(l20_path)
                 l20_states = torch.from_numpy(npz["l20_states"]).to(dtype=compute_dtype)
                 input_ids = torch.from_numpy(npz["input_ids"]).to(dtype=torch.int32)
                 sample_offsets = torch.from_numpy(npz["sample_offsets"]).to(dtype=torch.int64)
+                l20_pre_all = torch.from_numpy(npz["l20_pre"]) if "l20_pre" in npz.files else None
+                l20_skv_all = torch.from_numpy(npz["l20_shared_kv"]) if "l20_shared_kv" in npz.files else None
+                l20_ik_all = torch.from_numpy(npz["l20_index_keys"]) if "l20_index_keys" in npz.files else None
+                l20_sel_all = torch.from_numpy(npz["l20_selected"]) if "l20_selected" in npz.files else None
+                l20_cand_all = torch.from_numpy(npz["l20_candidates"]) if "l20_candidates" in npz.files else None
 
             l39_hidden_chunks: List[Any] = []
             topk_vals_chunks: List[Any] = []
@@ -940,26 +949,70 @@ def extract_mtp_teacher_logits_remote(
 
             with torch.inference_mode():
                 num_seqs = int(sample_offsets.numel() - 1)
+                dev0 = layer_device[consumer_start]
                 for s_i in range(num_seqs):
                     s0 = int(sample_offsets[s_i].item())
                     s1 = int(sample_offsets[s_i + 1].item())
                     if s1 - s0 < 2:
                         continue
+                    seq_len = s1 - s0
                     seq_l20 = l20_states[s0:s1]  # [S, 4, D]
                     seq_ids = input_ids[s0:s1]   # [S]
-                    # Collapse 4-stream state for standard transformer consumer layers when hidden_size matches
-                    h = (
-                        seq_l20.mean(dim=1).unsqueeze(0)
-                        if seq_l20.ndim == 3
-                        else seq_l20.unsqueeze(0)
-                    )  # [1, S, D]
+                    if seq_l20.ndim == 3:
+                        h = seq_l20.unsqueeze(0).to(device=dev0, dtype=compute_dtype)
+                    else:
+                        h = (
+                            seq_l20.unsqueeze(0)
+                            .unsqueeze(2)
+                            .expand(1, seq_len, model_cfg.hc_mult, -1)
+                            .contiguous()
+                            .to(device=dev0, dtype=compute_dtype)
+                        )
+                    if l20_pre_all is not None:
+                        pre = l20_pre_all[s0:s1].unsqueeze(0).to(device=dev0, dtype=torch.float32)
+                    else:
+                        pre = torch.zeros((1, seq_len, model_cfg.hc_mult), device=dev0, dtype=torch.float32)
+                        pre[..., 0] = 1.0
+                    empty_skv, empty_ik, empty_sel, empty_cand = dsv41_empty_kv_state_torch(
+                        1, seq_len, model_cfg, device=dev0, dtype=compute_dtype
+                    )
+                    skv = (
+                        l20_skv_all[s0:s1].unsqueeze(0).to(device=dev0, dtype=compute_dtype)
+                        if l20_skv_all is not None
+                        else empty_skv
+                    )
+                    ik = (
+                        l20_ik_all[s0:s1].unsqueeze(0).to(device=dev0, dtype=compute_dtype)
+                        if l20_ik_all is not None
+                        else empty_ik
+                    )
+                    sel = (
+                        l20_sel_all[s0:s1].unsqueeze(0).to(device=dev0, dtype=torch.int32)
+                        if l20_sel_all is not None
+                        else empty_sel
+                    )
+                    cand = (
+                        l20_cand_all[s0:s1].unsqueeze(0).to(device=dev0, dtype=torch.uint8)
+                        if l20_cand_all is not None
+                        else empty_cand
+                    )
 
                     # L21..L23 consumer prefix
-                    h = _run_layer_range(h, consumer_start, min(DS41_ARCH.loop_core_start - 1, consumer_end))
-                    anchor = h.clone()
+                    anchor_h, anchor_pre, skv_a, ik_a, sel_a, cand_a = _run_layer_range(
+                        h, pre, skv, ik, sel, cand, consumer_start, min(DS41_ARCH.loop_core_start - 1, consumer_end)
+                    )
 
                     # Pass 0 through L24..L35 (base weights)
-                    h = _run_layer_range(h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end))
+                    h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_range(
+                        anchor_h.clone(),
+                        anchor_pre,
+                        skv_a,
+                        ik_a,
+                        sel_a,
+                        cand_a,
+                        DS41_ARCH.loop_core_start,
+                        min(DS41_ARCH.loop_core_end, consumer_end),
+                    )
                     h_prev = h.clone()
 
                     # Passes 1..T-1 through L24..L35 with EntryGate + Core LoRA
@@ -967,9 +1020,9 @@ def extract_mtp_teacher_logits_remote(
                         core_hooks: List[Any] = []
                         try:
                             for l_idx in range(DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end) + 1):
-                                if l_idx in layer_device:
+                                if l_idx in layers:
                                     core_hooks.extend(
-                                        _apply_lora_deltas_for_layer(
+                                        attach_dsv41_lora_hooks(
                                             layers[l_idx],
                                             l_idx,
                                             core_lora_tensors,
@@ -980,26 +1033,48 @@ def extract_mtp_teacher_logits_remote(
                                     )
                             for p_idx in range(1, loop_depth):
                                 h_prev = h.clone()
-                                h = _apply_workspace_entry_gate(anchor.to(h.device), h, entry_tensors, pass_idx=p_idx)
-                                h = _run_layer_range(
-                                    h, DS41_ARCH.loop_core_start, min(DS41_ARCH.loop_core_end, consumer_end)
+                                h = apply_workspace_entry_gate_torch(
+                                    anchor_h.to(h.device),
+                                    h,
+                                    entry_tensors,
+                                    pass_idx=p_idx,
+                                    delta_rms_match=delta_rms_match,
+                                )
+                                h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_range(
+                                    h,
+                                    anchor_pre,
+                                    skv_a,
+                                    ik_a,
+                                    sel_a,
+                                    cand_a,
+                                    DS41_ARCH.loop_core_start,
+                                    min(DS41_ARCH.loop_core_end, consumer_end),
                                 )
                         finally:
                             for hk in core_hooks:
                                 hk.remove()
 
                         if loopcd_omega != 0.0:
-                            h = h + float(loopcd_omega) * (h - h_prev.to(h.device))
+                            hf = h.float()
+                            rf = h_prev.to(h.device).float()
+                            pushed = hf + float(loopcd_omega) * (hf - rf)
+                            rms_hf = torch.sqrt(torch.mean(hf * hf, dim=-1, keepdim=True) + 1e-6)
+                            rms_p = torch.sqrt(torch.mean(pushed * pushed, dim=-1, keepdim=True) + 1e-6)
+                            h = (pushed * (rms_hf / rms_p)).to(dtype=h.dtype)
 
-                    # L36..L39 Coda readout + final norm + LM head
-                    h = _run_layer_range(h, DS41_ARCH.coda_start, consumer_end)
-                    h = h.to(device=head_device, dtype=compute_dtype)
-                    if final_norm is not None:
-                        h = final_norm(h)
-                    logits = lm_head(h) if lm_head is not None else h  # [1, S, V]
+                    # L36..L39 Coda readout + 4-stream final collapse + RMSNorm + LM head
+                    h, pre_curr, _, _, _, _ = _run_layer_range(
+                        h, pre_curr, skv_p, ik_p, sel_p, cand_p, DS41_ARCH.coda_start, consumer_end
+                    )
+                    h_head = h.to(device=head_device, dtype=compute_dtype)
+                    pre_head = pre_curr.to(device=head_device, dtype=torch.float32)
+                    h_collapsed = dsv41_final_collapse_torch(
+                        h_head, pre_head, final_norm_w, eps=model_cfg.rms_norm_eps
+                    )
+                    logits = lm_head(h_collapsed)  # [1, S, V]
 
                     # Align positions 0..S-2 predicting next tokens 1..S-1
-                    h_pos = h[0, :-1].contiguous()
+                    h_pos = h_collapsed[0, :-1].contiguous()
                     logits_pos = logits[0, :-1].float()
                     k_eff = min(top_k_logits, int(logits_pos.shape[-1]))
                     top_v, top_i = torch.topk(logits_pos, k=k_eff, dim=-1)

@@ -23,7 +23,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -60,6 +62,26 @@ MXFP4_E2M1_LUT: Tuple[float, ...] = (
     -6.0,
 )
 
+# Native DeepSeek-V4.1-Flash-1017 linear projection paths matching official
+# model.safetensors.index.json and jasontitus/mlx-stq-trainer/vllm_loop.
+DSV41_NATIVE_TARGET_MODULES: Tuple[str, ...] = (
+    "attn.wq_a",
+    "attn.wq_b",
+    "attn.wkv",
+    "attn.wo_a.g0",
+    "attn.wo_a.g1",
+    "attn.wo_a.g2",
+    "attn.wo_a.g3",
+    "attn.wo_a.g4",
+    "attn.wo_a.g5",
+    "attn.wo_a.g6",
+    "attn.wo_a.g7",
+    "attn.wo_b",
+    "ffn.shared_experts.w1",
+    "ffn.shared_experts.w3",
+    "ffn.shared_experts.w2",
+)
+
 # Default canonical target modules matching flare/reference/config.py and R5-A@300
 DEFAULT_CORE_TARGET_MODULES: Tuple[str, ...] = (
     "self_attn.q_proj",
@@ -93,11 +115,18 @@ _ENGRAM_LARGE_TABLE_TOKENS: Tuple[str, ...] = (
 
 
 def is_engram_weight_key(key: str) -> bool:
-    """Return True if ``key`` belongs to a large Engram lookup table that must stay on CPU RAM."""
+    """Return True if ``key`` belongs to a large Engram lookup table that must stay on CPU RAM.
+
+    Matches large lookup tables (e.g. ``layers.1.engram.embed.weight``, ``layers.14.engram.embed.scale``,
+    ``model.layers.14.engram.hash_table.scales``) while excluding the tiny GPU projection weights
+    (``layers.1.engram.wkv.{weight,scale}``, ``q_weight``, ``k_weight``).
+    """
     low = key.lower()
-    if "engram" not in low:
+    idx = low.find("engram")
+    if idx < 0:
         return False
-    return any(tok in low for tok in _ENGRAM_LARGE_TABLE_TOKENS)
+    after_engram = low[idx + len("engram") :]
+    return any(tok in after_engram for tok in ("embed", "table", "ngram", "hash_table")) or "engram_weight" in low
 
 
 def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -109,6 +138,124 @@ def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
                 break
             digest.update(buf)
     return digest.hexdigest()
+
+
+def _build_fp8_e4m3_lut() -> Tuple[float, ...]:
+    """Build exact 256-entry IEEE FP8 E4M3FN (1-4-3, bias 7, no inf, S.1111.111=NaN->0) LUT."""
+    lut: List[float] = []
+    for code in range(256):
+        sign = -1.0 if (code & 0x80) else 1.0
+        exp = (code >> 3) & 0x0F
+        man = code & 0x07
+        if exp == 0x0F and man == 7:
+            val = 0.0
+        elif exp > 0:
+            val = (1.0 + man / 8.0) * math.ldexp(1.0, exp - 7)
+        else:
+            val = (man / 8.0) * math.ldexp(1.0, -6)
+        lut.append(sign * val)
+    return tuple(lut)
+
+
+FP8_E4M3_LUT: Tuple[float, ...] = _build_fp8_e4m3_lut()
+
+
+def dequantize_mxfp8_block_numpy(
+    weight_u8: Any,
+    scale_e8m0_u8: Any,
+    block_size: Tuple[int, int] = (32, 32),
+) -> Any:
+    """Dequantize official DeepSeek-V4.1 block-[32,32] F8_E4M3 weight + F8_E8M0 scale to float32.
+
+    Matches ``deepseek-ai/DeepSeek-V4.1-Flash-1017`` trunk linears (``*.weight`` ``F8_E4M3`` +
+    ``*.scale`` ``F8_E8M0`` with ``weight_block_size: [32, 32]``).
+    """
+    if np is None:
+        raise RuntimeError("numpy is required for dequantize_mxfp8_block_numpy")
+    w_codes = np.asarray(weight_u8, dtype=np.uint8)
+    scales = np.asarray(scale_e8m0_u8, dtype=np.uint8)
+    lut = np.asarray(FP8_E4M3_LUT, dtype=np.float32)
+    w_f32 = lut[w_codes]
+    exp_i32 = scales.astype(np.int32) - 127
+    s_f32 = np.where(scales == 255, 0.0, np.ldexp(np.ones_like(exp_i32, dtype=np.float32), exp_i32))
+    if w_f32.ndim == 2 and s_f32.ndim == 2:
+        m, n = w_f32.shape
+        sm, sn = s_f32.shape
+        bm = block_size[0] if sm * block_size[0] >= m else max(1, math.ceil(m / sm))
+        bn = block_size[1] if sn * block_size[1] >= n else max(1, math.ceil(n / sn))
+        expanded = np.repeat(np.repeat(s_f32, bm, axis=0), bn, axis=1)[:m, :n]
+        return w_f32 * expanded
+    return w_f32 * s_f32
+
+
+def dequantize_engram_records_numpy(
+    codes_u8: Any,
+    scales_e8m0_u8: Any,
+    group_size: int = 32,
+) -> Any:
+    """Dequantize DeepSeek-V4.1 Engram MXFP8 rows (``[R, 256]`` F8_E4M3 + ``[R, 8]`` F8_E8M0) to float32."""
+    if np is None:
+        raise RuntimeError("numpy is required for dequantize_engram_records_numpy")
+    codes = np.asarray(codes_u8, dtype=np.uint8)
+    scales = np.asarray(scales_e8m0_u8, dtype=np.uint8)
+    lut = np.asarray(FP8_E4M3_LUT, dtype=np.float32)
+    vals = lut[codes]
+    exp_i32 = scales.astype(np.int32) - 127
+    s_f32 = np.where(scales == 255, 0.0, np.ldexp(np.ones_like(exp_i32, dtype=np.float32), exp_i32))
+    d_dim = vals.shape[-1]
+    s_exp = np.repeat(s_f32, group_size, axis=-1)[..., :d_dim]
+    return vals * s_exp
+
+
+_FP8_LUT_TORCH_CACHE: Dict[str, Any] = {}
+_MXFP4_LUT_TORCH_CACHE: Dict[str, Any] = {}
+
+
+def dequantize_mxfp8_block_torch(
+    weight_u8: Any,
+    scale_e8m0_u8: Any,
+    *,
+    block_size: Tuple[int, int] = (32, 32),
+    dtype: Any = None,
+) -> Any:
+    """Dequantize DeepSeek-V4.1 block-[32,32] F8_E4M3 (uint8 or float8_e4m3fn) + F8_E8M0 scale."""
+    import torch
+
+    out_dtype = dtype or torch.bfloat16
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    if fp8_e4m3 is not None and weight_u8.dtype == fp8_e4m3:
+        w_f32 = weight_u8.to(dtype=torch.float32)
+    elif weight_u8.dtype == torch.uint8:
+        if fp8_e4m3 is not None:
+            w_f32 = weight_u8.view(fp8_e4m3).to(dtype=torch.float32)
+        else:
+            dev_key = str(weight_u8.device)
+            lut = _FP8_LUT_TORCH_CACHE.get(dev_key)
+            if lut is None:
+                lut = torch.tensor(FP8_E4M3_LUT, device=weight_u8.device, dtype=torch.float32)
+                _FP8_LUT_TORCH_CACHE[dev_key] = lut
+            w_f32 = lut[weight_u8.to(dtype=torch.long)]
+    else:
+        w_f32 = weight_u8.to(dtype=torch.float32)
+
+    if scale_e8m0_u8 is None:
+        return w_f32.to(dtype=out_dtype)
+
+    s_raw = scale_e8m0_u8.to(device=weight_u8.device)
+    if s_raw.dtype == torch.uint8:
+        exp_f = s_raw.to(dtype=torch.float32) - 127.0
+        s_f32 = torch.where(s_raw == 255, torch.zeros_like(exp_f), torch.exp2(exp_f))
+    else:
+        s_f32 = s_raw.to(dtype=torch.float32)
+
+    if w_f32.ndim == 2 and s_f32.ndim == 2:
+        m, n = int(w_f32.shape[0]), int(w_f32.shape[1])
+        sm, sn = int(s_f32.shape[0]), int(s_f32.shape[1])
+        bm = block_size[0] if sm * block_size[0] >= m else max(1, math.ceil(m / sm))
+        bn = block_size[1] if sn * block_size[1] >= n else max(1, math.ceil(n / sn))
+        expanded = s_f32.repeat_interleave(bm, dim=0).repeat_interleave(bn, dim=1)[:m, :n]
+        return (w_f32 * expanded).to(dtype=out_dtype)
+    return (w_f32 * s_f32).to(dtype=out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +357,11 @@ def dequantize_mxfp4_torch(
 
     out_dtype = dtype or torch.bfloat16
     dev = packed_u8.device
-    lut = torch.tensor(MXFP4_E2M1_LUT, device=dev, dtype=torch.float32)
+    dev_key = str(dev)
+    lut = _MXFP4_LUT_TORCH_CACHE.get(dev_key)
+    if lut is None:
+        lut = torch.tensor(MXFP4_E2M1_LUT, device=dev, dtype=torch.float32)
+        _MXFP4_LUT_TORCH_CACHE[dev_key] = lut
 
     low = (packed_u8 & 0x0F).to(dtype=torch.long)
     high = ((packed_u8 >> 4) & 0x0F).to(dtype=torch.long)
@@ -267,6 +418,8 @@ def build_quantized_frozen_linear(
             ctx.has_scale = s_q is not None
             if mode == "fp8":
                 w_mat = dequantize_fp8_blockwise_torch(w_q, s_q, dtype=out_dtype)
+            elif mode == "mxfp8_block":
+                w_mat = dequantize_mxfp8_block_torch(w_q, s_q, dtype=out_dtype)
             elif mode == "mxfp4":
                 w_mat = dequantize_mxfp4_torch(w_q, s_q, dtype=out_dtype)
             else:
@@ -280,6 +433,8 @@ def build_quantized_frozen_linear(
             s_q = s_saved if ctx.has_scale else None
             if ctx.mode == "fp8":
                 w_mat = dequantize_fp8_blockwise_torch(w_q, s_q, dtype=ctx.out_dtype)
+            elif ctx.mode == "mxfp8_block":
+                w_mat = dequantize_mxfp8_block_torch(w_q, s_q, dtype=ctx.out_dtype)
             elif ctx.mode == "mxfp4":
                 w_mat = dequantize_mxfp4_torch(w_q, s_q, dtype=ctx.out_dtype)
             else:
@@ -340,10 +495,265 @@ def _get_submodule_by_path(root: Any, rel_path: str) -> Optional[Any]:
     for p in rel_path.split("."):
         if not p:
             continue
-        if not hasattr(cur, p):
+        if hasattr(cur, p):
+            cur = getattr(cur, p)
+        elif hasattr(cur, "__contains__") and hasattr(cur, "__getitem__") and p in cur:
+            cur = cur[p]
+        else:
             return None
-        cur = getattr(cur, p)
     return cur
+
+
+# ---------------------------------------------------------------------------
+# Raw Binary Safetensors Reader (Handles F8_E4M3, F8_E8M0, I8, BF16, F32 Safely)
+# ---------------------------------------------------------------------------
+_SAFETENSORS_RAW_NP_DTYPE_NAMES: Dict[str, str] = {
+    "F8_E4M3": "uint8",
+    "F8_E5M2": "uint8",
+    "F8_E8M0": "uint8",
+    "I8": "uint8",
+    "U8": "uint8",
+    "BF16": "uint16",
+    "F16": "float16",
+    "F32": "float32",
+    "F64": "float64",
+    "I32": "int32",
+    "U32": "uint32",
+    "I64": "int64",
+    "U64": "uint64",
+}
+
+
+def read_safetensors_header(path: Path) -> Tuple[int, Dict[str, Any]]:
+    """Read ``(data_base_offset, header_dict)`` from a ``.safetensors`` file without loading tensor bytes."""
+    with Path(path).open("rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Truncated safetensors header length in {path}")
+        hlen = struct.unpack("<Q", raw_len)[0]
+        header = json.loads(fh.read(hlen).decode("utf-8"))
+    return 8 + int(hlen), header
+
+
+class RawSafetensorsIndex:
+    """Fast, dtype-safe binary safetensors reader for official ``DeepSeek-V4.1-Flash-1017`` checkpoints.
+
+    Mirrors ``jasontitus/mlx-stq-trainer/src/exl3_mlx/qmm_moe.py:_SafetensorIndex``:
+      - Handles ``F8_E4M3``, ``F8_E8M0``, ``I8`` (packed MXFP4), ``BF16``, ``F16``, ``F32`` without
+        failing on exotic ``safetensors``/``torch`` dtype mappings (notably ``F8_E8M0``).
+      - Reads each shard sequentially in 64 MiB chunks into a bounded LRU ``bytearray`` (default 2 shards)
+        and issues ``POSIX_FADV_DONTNEED`` so 139+ GB of shards never bloat container cgroup RAM.
+      - Supports direct threaded ``os.pread`` row slicing (``pread_rows``) for 196B Engram shards
+        (``model-00047`` / ``model-00048``) using <50 MB host RAM instead of loading 101 GB shards.
+    """
+
+    def __init__(self, base_dir: Path, *, max_cached_shards: int = 2) -> None:
+        self.base_dir = Path(base_dir)
+        self.weight_map: Dict[str, Path] = load_safetensors_weight_map(self.base_dir)
+        self._headers_only: Dict[Path, Tuple[int, Dict[str, Any]]] = {}
+        self._shard_buffers: Dict[Path, Tuple[int, Dict[str, Any], memoryview]] = {}
+        self._lru_order: List[Path] = []
+        self._max_cached = max(1, int(max_cached_shards))
+
+    def has(self, key: str) -> bool:
+        return key in self.weight_map
+
+    def keys(self) -> List[str]:
+        return list(self.weight_map.keys())
+
+    def tensor_meta(self, key: str) -> Tuple[Path, int, Dict[str, Any]]:
+        """Return ``(shard_path, data_base_offset, tensor_meta_dict)`` without loading shard bytes."""
+        fpath = self.weight_map[key]
+        cached = self._headers_only.get(fpath)
+        if cached is None:
+            cached = read_safetensors_header(fpath)
+            self._headers_only[fpath] = cached
+        base, hdr = cached
+        if key not in hdr:
+            raise KeyError(f"Tensor {key!r} not found in safetensors header of {fpath}")
+        return fpath, base, hdr[key]
+
+    def _load_shard(self, fpath: Path) -> Tuple[int, Dict[str, Any], memoryview]:
+        entry = self._shard_buffers.get(fpath)
+        if entry is not None:
+            if fpath in self._lru_order:
+                self._lru_order.remove(fpath)
+                self._lru_order.append(fpath)
+            return entry
+        while len(self._lru_order) >= self._max_cached:
+            evict = self._lru_order.pop(0)
+            old = self._shard_buffers.pop(evict, None)
+            if old is not None:
+                old[2].release()
+
+        fd = os.open(str(fpath), os.O_RDONLY)
+        try:
+            st_size = os.fstat(fd).st_size
+            buf = bytearray(st_size)
+            view = memoryview(buf)
+            pos = 0
+            chunk_bytes = 64 << 20
+            while pos < st_size:
+                chunk = os.pread(fd, min(chunk_bytes, st_size - pos), pos)
+                if not chunk:
+                    break
+                n = len(chunk)
+                view[pos : pos + n] = chunk
+                pos += n
+            try:
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+        hlen = struct.unpack("<Q", view[:8])[0]
+        hdr = json.loads(bytes(view[8 : 8 + hlen]).decode("utf-8"))
+        base = 8 + int(hlen)
+        self._headers_only[fpath] = (base, hdr)
+        entry = (base, hdr, view)
+        self._shard_buffers[fpath] = entry
+        self._lru_order.append(fpath)
+        return entry
+
+    def close(self) -> None:
+        while self._lru_order:
+            evict = self._lru_order.pop(0)
+            old = self._shard_buffers.pop(evict, None)
+            if old is not None:
+                old[2].release()
+
+    def read_raw_numpy(self, key: str) -> Tuple[Any, str]:
+        """Read ``(numpy_array_copy, safetensors_dtype_str)`` for ``key``."""
+        if np is None:
+            raise RuntimeError("numpy is required for RawSafetensorsIndex.read_raw_numpy")
+        fpath = self.weight_map[key]
+        base, hdr, view = self._load_shard(fpath)
+        meta = hdr[key]
+        dt_str = str(meta["dtype"])
+        shape = [int(d) for d in meta["shape"]]
+        off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+        np_dt_name = _SAFETENSORS_RAW_NP_DTYPE_NAMES.get(dt_str)
+        if np_dt_name is None:
+            raise ValueError(f"Unsupported safetensors dtype {dt_str!r} for key {key!r}")
+        arr = np.frombuffer(view[base + off0 : base + off1], dtype=np.dtype(np_dt_name)).reshape(shape).copy()
+        return arr, dt_str
+
+    def read_f32_numpy(self, key: str) -> Any:
+        """Read tensor as float32 numpy array (exact BF16/F16/F32 conversion)."""
+        arr, dt_str = self.read_raw_numpy(key)
+        if dt_str == "BF16":
+            return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        return arr.astype(np.float32)
+
+    def read_tensor_torch(self, key: str, *, device: str = "cpu", dtype: Any = None) -> Any:
+        """Read a standard floating/integer tensor into PyTorch (handles BF16/F16/F32/U8/I8)."""
+        import torch
+
+        arr, dt_str = self.read_raw_numpy(key)
+        if dt_str == "BF16":
+            t = torch.from_numpy(arr.view(np.int16)).view(torch.bfloat16)
+        elif dt_str in ("F8_E4M3", "F8_E5M2", "F8_E8M0", "I8", "U8"):
+            t = torch.from_numpy(arr.view(np.uint8))
+        else:
+            t = torch.from_numpy(arr)
+        if dtype is not None and dt_str not in ("F8_E4M3", "F8_E5M2", "F8_E8M0", "I8", "U8"):
+            t = t.to(dtype=dtype)
+        return t.to(device=device, non_blocking=(device != "cpu"))
+
+    def read_linear_dequant_torch(
+        self,
+        base_name: str,
+        *,
+        device: str = "cpu",
+        dtype: Any = None,
+        block_size: Tuple[int, int] = (32, 32),
+    ) -> Any:
+        """Read a linear weight ``<base_name>.weight`` (dequantizing ``.scale`` F8_E8M0 or ``.weight_scale_inv``)."""
+        import torch
+
+        out_dtype = dtype or torch.bfloat16
+        w_key = f"{base_name}.weight"
+        s_key = f"{base_name}.scale"
+        s_inv_key = f"{base_name}.weight_scale_inv"
+        w_raw, dt_str = self.read_raw_numpy(w_key)
+
+        if self.has(s_key):
+            s_raw, s_dt = self.read_raw_numpy(s_key)
+            w_t = torch.from_numpy(w_raw.view(np.uint8)).to(device=device, non_blocking=(device != "cpu"))
+            s_t = (
+                torch.from_numpy(s_raw.view(np.uint8)).to(device=device, non_blocking=(device != "cpu"))
+                if s_dt in ("F8_E8M0", "U8", "I8")
+                else torch.from_numpy(s_raw.astype(np.float32)).to(device=device, non_blocking=(device != "cpu"))
+            )
+            if dt_str == "F8_E4M3":
+                return dequantize_mxfp8_block_torch(w_t, s_t, block_size=block_size, dtype=out_dtype)
+            if dt_str in ("I8", "U8"):
+                return dequantize_mxfp4_torch(w_t, s_t, block_size=32, dtype=out_dtype)
+            raise ValueError(f"Unsupported quantized linear dtype {dt_str!r} for {w_key}")
+
+        if self.has(s_inv_key):
+            s_inv = self.read_tensor_torch(s_inv_key, device=device, dtype=torch.float32)
+            w_t = torch.from_numpy(w_raw.view(np.uint8)).to(device=device, non_blocking=(device != "cpu"))
+            fp8_dt = getattr(torch, "float8_e4m3fn", None)
+            if dt_str == "F8_E4M3" and fp8_dt is not None:
+                w_t = w_t.view(fp8_dt)
+            return dequantize_fp8_blockwise_torch(w_t, s_inv, dtype=out_dtype)
+
+        if dt_str == "BF16":
+            t = torch.from_numpy(w_raw.view(np.int16)).view(torch.bfloat16)
+        else:
+            t = torch.from_numpy(w_raw)
+        return t.to(device=device, dtype=out_dtype, non_blocking=(device != "cpu"))
+
+    def pread_rows_u8(
+        self,
+        key: str,
+        row_indices: Sequence[int],
+        *,
+        workers: int = 8,
+    ) -> Tuple[Any, int]:
+        """Read specific row slices of a 2D uint8/F8_E4M3/F8_E8M0 tensor via ``os.pread`` (zero full-shard RAM)."""
+        if np is None:
+            raise RuntimeError("numpy is required for RawSafetensorsIndex.pread_rows_u8")
+        fpath, base, meta = self.tensor_meta(key)
+        shape = [int(d) for d in meta["shape"]]
+        if len(shape) != 2:
+            raise ValueError(f"pread_rows_u8 requires 2D tensor, got shape {shape} for {key}")
+        n_rows, width = shape[0], shape[1]
+        data_start = base + int(meta["data_offsets"][0])
+        indices = [int(r) for r in row_indices]
+        out = np.empty((len(indices), width), dtype=np.uint8)
+        if not indices:
+            return out, width
+
+        fd = os.open(str(fpath), os.O_RDONLY)
+        try:
+            def _read_slice(positions: Sequence[int]) -> None:
+                for pos in positions:
+                    rid = indices[pos]
+                    if rid < 0 or rid >= n_rows:
+                        raise IndexError(f"Row {rid} out of range [0, {n_rows}) for {key}")
+                    raw = os.pread(fd, width, data_start + rid * width)
+                    if len(raw) != width:
+                        raise ValueError(f"Truncated pread ({len(raw)}/{width} bytes) for {key} row {rid}")
+                    out[pos] = np.frombuffer(raw, dtype=np.uint8)
+
+            eff_workers = min(max(1, int(workers)), len(indices))
+            if eff_workers > 1:
+                with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    list(pool.map(_read_slice, [range(w, len(indices), eff_workers) for w in range(eff_workers)]))
+            else:
+                _read_slice(range(len(indices)))
+            try:
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        return out, width
 
 
 def _wrap_engram_cpu_offload_module(mod: Any) -> None:
@@ -396,19 +806,16 @@ def load_safetensors_weight_map(base_dir: Path) -> Dict[str, Path]:
         return {k: base_dir / v for k, v in raw_map.items()}
     single_file = base_dir / "model.safetensors"
     if single_file.exists():
-        from safetensors import safe_open
-
-        with safe_open(str(single_file), framework="pt", device="cpu") as sf:
-            return {k: single_file for k in sf.keys()}
+        _, hdr = read_safetensors_header(single_file)
+        return {k: single_file for k in hdr.keys() if k != "__metadata__"}
     shards = sorted(base_dir.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"No .safetensors weight files found under {base_dir}")
-    from safetensors import safe_open
-
     wmap: Dict[str, Path] = {}
     for spath in shards:
-        with safe_open(str(spath), framework="pt", device="cpu") as sf:
-            for k in sf.keys():
+        _, hdr = read_safetensors_header(spath)
+        for k in hdr.keys():
+            if k != "__metadata__":
                 wmap[k] = spath
     return wmap
 
@@ -654,6 +1061,8 @@ def discover_layer_lora_targets(
 
     _probe(candidates)
     if len(found) < 4:
+        _probe(DSV41_NATIVE_TARGET_MODULES)
+    if len(found) < 4:
         _probe(MLA_FALLBACK_TARGET_MODULES)
     return found
 
@@ -665,16 +1074,78 @@ def apply_workspace_entry_gate_torch(
     *,
     pass_idx: int = 1,
     eps: float = 1e-6,
+    delta_rms_match: bool = False,
 ) -> Any:
-    """Apply canonical R5-A / Flare EntryGate ``h_in = a + RMSNorm(h_prev, norm_w) * gamma (+ step)``.
+    """Apply WorkspaceEntry / EntryGate supporting BOTH upstream ``R5-A`` and Flare canonical formats.
 
-    Also supports bottleneck (``down``/``up``) EntryGate checkpoints for backward compatibility.
+    Supported checkpoint layouts:
+      1. Upstream ``sliderforthewin/Looped-DeepSeek-V4.1-Flash`` (``sushi-dsv41-loop-v1`` / ``vllm_loop``):
+         ``entry.p{slot}.{gs,gm,a,b}`` or ``loop.entry.p{slot}.{gs,gm,a,b}``:
+         ``af + tanh(gs) * (s_hat - af) + gm * (cat([ns, na]) @ a @ b)`` per 4-stream HC highway.
+      2. Canonical Flare RMSNorm EntryGate:
+         ``entry_gate.gamma_gate``, ``entry_gate.norm_weight``, optional ``entry_gate.pass_step_embeddings``.
+      3. Bottleneck ``down``/``up``/``alpha`` fallback.
     Works seamlessly on both 4-stream ``[B, S, 4, D]`` and collapsed ``[B, S, D]`` tensors.
     """
     import torch
 
     if not entry_tensors:
         return h_prev
+
+    # 1. Upstream sushi-dsv41-loop-v1 / vllm_loop WorkspaceEntry (`entry.p{q}.{gs,gm,a,b}`)
+    slot_indices: List[int] = []
+    prefix_match = ""
+    for pfx in ("entry.p", "loop.entry.p"):
+        found_slots = sorted(
+            {
+                int(k[len(pfx) :].split(".", 1)[0])
+                for k in entry_tensors.keys()
+                if k.startswith(pfx) and k.endswith(".gs")
+            }
+        )
+        if found_slots:
+            slot_indices = found_slots
+            prefix_match = pfx
+            break
+
+    if slot_indices:
+        slot = min(max(1, int(pass_idx)), max(slot_indices))
+        if slot not in slot_indices:
+            slot = slot_indices[-1]
+        base_k = f"{prefix_match}{slot}"
+        gs = entry_tensors[f"{base_k}.gs"].to(device=h_prev.device, dtype=torch.float32)
+        gm = entry_tensors[f"{base_k}.gm"].to(device=h_prev.device, dtype=torch.float32)
+        a_mat = entry_tensors[f"{base_k}.a"].to(device=h_prev.device, dtype=torch.float32)
+        b_mat = entry_tensors[f"{base_k}.b"].to(device=h_prev.device, dtype=torch.float32)
+
+        af = anchor.to(device=h_prev.device, dtype=torch.float32)
+        sf = h_prev.to(dtype=torch.float32)
+        rms_af = torch.sqrt(torch.mean(af * af, dim=-1, keepdim=True) + eps)
+        rms_sf = torch.sqrt(torch.mean(sf * sf, dim=-1, keepdim=True) + eps)
+        ns = sf / rms_sf
+        na = af / rms_af
+        rms_ns = torch.sqrt(torch.mean(ns * ns, dim=-1, keepdim=True) + eps)
+        s_hat = ns * (rms_af / rms_ns)
+        pair = torch.cat((ns, na), dim=-1)
+        delta = torch.matmul(torch.matmul(pair, a_mat), b_mat)
+
+        if h_prev.ndim == 4 and gs.ndim == 2:
+            gs_v = gs.unsqueeze(0).unsqueeze(0)
+            gm_v = gm.unsqueeze(0).unsqueeze(0)
+        elif h_prev.ndim == 3 and gs.ndim == 2:
+            gs_v = gs.mean(dim=0, keepdim=True).unsqueeze(0)
+            gm_v = gm.mean(dim=0, keepdim=True).unsqueeze(0)
+        else:
+            gs_v = gs
+            gm_v = gm
+
+        if delta_rms_match:
+            rms_d = torch.sqrt(torch.mean(delta * delta, dim=-1, keepdim=True) + eps)
+            gm_term = torch.tanh(gm_v) * (delta * (rms_af / rms_d))
+        else:
+            gm_term = gm_v * delta
+        out = af + torch.tanh(gs_v) * (s_hat - af) + gm_term
+        return out.to(dtype=h_prev.dtype)
 
     if "entry_gate.gamma_gate" in entry_tensors:
         gamma = entry_tensors["entry_gate.gamma_gate"].to(device=h_prev.device, dtype=h_prev.dtype)

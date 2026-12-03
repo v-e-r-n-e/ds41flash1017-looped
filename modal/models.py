@@ -780,13 +780,21 @@ def build_torch_loop_adapter_suite(
             self.core_target_names: List[str] = []
             self.coda_target_names: List[str] = []
 
+            def _get_layer(idx: int) -> Optional[Any]:
+                if isinstance(layers, Mapping):
+                    return layers.get(idx)
+                if 0 <= idx < len(layers):
+                    return layers[idx]
+                return None
+
             core_slots = max_depth if pass_conditioned_core else 1
             seen_core_mods = set()
-            for l_idx in range(core_start, min(core_end + 1, len(layers))):
-                if l_idx not in layer_device_map:
+            for l_idx in range(core_start, core_end + 1):
+                layer_mod = _get_layer(l_idx)
+                if layer_mod is None or l_idx not in layer_device_map:
                     continue
                 dev = layer_device_map[l_idx]
-                targets = discover_layer_lora_targets(layers[l_idx], DEFAULT_CORE_TARGET_MODULES)
+                targets = discover_layer_lora_targets(layer_mod, DEFAULT_CORE_TARGET_MODULES)
                 for mod_path, sub, in_f, out_f in targets:
                     key = f"L{l_idx}__{mod_path.replace('.', '__')}"
                     lora_mod = TorchLinearLoRA(in_f, out_f, lora_rank, lora_alpha, core_slots, dev)
@@ -795,21 +803,30 @@ def build_torch_loop_adapter_suite(
                     self._register_lora_hook(sub, lora_mod, is_core=True)
 
                 if pass_conditioned_router:
-                    gate_sub = getattr(getattr(layers[l_idx], "mlp", None), "gate", None)
-                    if gate_sub is not None:
-                        n_exp = int(getattr(gate_sub, "n_routed_experts", getattr(gate_sub, "out_features", num_routed_experts)))
+                    gate_hook_sub = getattr(getattr(getattr(layer_mod, "ffn", None), "gate", None), "logits_proj", None)
+                    if gate_hook_sub is None:
+                        gate_hook_sub = getattr(getattr(layer_mod, "mlp", None), "gate", None)
+                    if gate_hook_sub is not None:
+                        n_exp = int(
+                            getattr(
+                                gate_hook_sub,
+                                "n_routed_experts",
+                                getattr(gate_hook_sub, "out_features", num_routed_experts),
+                            )
+                        )
                         r_mod = TorchRouterDelta(
                             hidden_size, n_exp, router_lora_rank, router_lora_alpha, max_depth, dev
                         )
                         self.router_adapters[f"L{l_idx}"] = r_mod
-                        self._register_router_hook(gate_sub, r_mod)
+                        self._register_router_hook(gate_hook_sub, r_mod)
 
             seen_coda_mods = set()
-            for l_idx in range(coda_start, min(coda_end + 1, len(layers))):
-                if l_idx not in layer_device_map:
+            for l_idx in range(coda_start, coda_end + 1):
+                layer_mod = _get_layer(l_idx)
+                if layer_mod is None or l_idx not in layer_device_map:
                     continue
                 dev = layer_device_map[l_idx]
-                targets = discover_layer_lora_targets(layers[l_idx], DEFAULT_CORE_TARGET_MODULES)
+                targets = discover_layer_lora_targets(layer_mod, DEFAULT_CORE_TARGET_MODULES)
                 for mod_path, sub, in_f, out_f in targets:
                     key = f"L{l_idx}__{mod_path.replace('.', '__')}"
                     lora_mod = TorchLinearLoRA(in_f, out_f, lora_rank, lora_alpha, 1, dev)
@@ -910,10 +927,38 @@ def build_torch_loop_adapter_suite(
                         l_part, mod_part = key.split("__", 1)
                         layer_idx = int(l_part[1:])
                         mod_name = mod_part.replace("__", ".")
-                        prefix = f"model.layers.{layer_idx}.{mod_name}"
-                        a_t = tensors.get(f"{prefix}.lora_A.weight")
-                        b_t = tensors.get(f"{prefix}.lora_B.weight")
-                        if a_t is not None and b_t is not None and tuple(a_t.shape) == tuple(lora_mod.lora_A.shape[1:]) and tuple(b_t.shape) == tuple(lora_mod.lora_B.shape[1:]):
+                        # Match both canonical PEFT keys (`model.layers.{L}.{mod}.lora_A.weight`)
+                        # and upstream sushi-dsv41-loop-v1 keys (`blocks.{L}.attn.linears.{leaf}.lora_a`).
+                        a_t = b_t = None
+                        peft_prefixes = (
+                            f"model.layers.{layer_idx}.{mod_name}",
+                            f"layers.{layer_idx}.{mod_name}",
+                        )
+                        for pfx in peft_prefixes:
+                            if f"{pfx}.lora_A.weight" in tensors and f"{pfx}.lora_B.weight" in tensors:
+                                a_t = tensors[f"{pfx}.lora_A.weight"]
+                                b_t = tensors[f"{pfx}.lora_B.weight"]
+                                break
+                        if a_t is None and mod_name.startswith("attn."):
+                            alt_mod = "attn.linears." + mod_name[len("attn.") :]
+                            for pfx in (f"blocks.{layer_idx}.{alt_mod}", f"blocks.{layer_idx}.{mod_name}"):
+                                if f"{pfx}.lora_a" in tensors and f"{pfx}.lora_b" in tensors:
+                                    # Upstream layout is A: [in, r], B: [r, out] -> transpose to PEFT [r, in], [out, r]
+                                    a_t = tensors[f"{pfx}.lora_a"].t().contiguous()
+                                    b_t = tensors[f"{pfx}.lora_b"].t().contiguous()
+                                    break
+                        elif a_t is None:
+                            pfx = f"blocks.{layer_idx}.{mod_name}"
+                            if f"{pfx}.lora_a" in tensors and f"{pfx}.lora_b" in tensors:
+                                a_t = tensors[f"{pfx}.lora_a"].t().contiguous()
+                                b_t = tensors[f"{pfx}.lora_b"].t().contiguous()
+
+                        if (
+                            a_t is not None
+                            and b_t is not None
+                            and tuple(a_t.shape) == tuple(lora_mod.lora_A.shape[1:])
+                            and tuple(b_t.shape) == tuple(lora_mod.lora_B.shape[1:])
+                        ):
                             for s in range(lora_mod.num_slots):
                                 lora_mod.lora_A[s].copy_(a_t.to(device=lora_mod.lora_A.device, dtype=lora_mod.lora_A.dtype))
                                 lora_mod.lora_B[s].copy_(b_t.to(device=lora_mod.lora_B.device, dtype=lora_mod.lora_B.dtype))
