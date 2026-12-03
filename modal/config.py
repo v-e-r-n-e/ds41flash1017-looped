@@ -149,7 +149,7 @@ DEFAULT_L20_DOMAIN_MIX: Dict[str, float] = {
     "coding": 0.50,
     "tool_calling": 0.20,
     "json_structured": 0.15,
-    "general_polisher": 0.15,
+    "general_instruct": 0.15,
 }
 
 DEFAULT_MTP_DOMAIN_MIX: Dict[str, float] = {

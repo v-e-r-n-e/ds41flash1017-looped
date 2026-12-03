@@ -7,7 +7,7 @@ DeepSeek-V4.1-Flash-1017 consumer layers (``L21–L39``) reading precomputed
   - Pass-conditioned MoE router adaptation (pass-indexed router bias + LoRA in ``L24–L35``)
   - Randomized depth training ``T in {1, 2, 3}`` with pass-specific step embeddings
     and per-pass workspace entry gates
-  - Enforced >=15% mixed replay schedule (general/polisher + tool-calling + JSON)
+  - Enforced >=15% mixed replay schedule (general_instruct + tool-calling + JSON)
 
 Usage (local dry-run & synthetic forward/backward smoke test):
   python3 modal/train_sft.py --dry-run
@@ -100,7 +100,7 @@ class SFTTrainConfig:
     weight_decay: float = 0.01
     lora_rank: int = 96               # 64..128 -> 307M..593M params
     router_lora_rank: int = 48
-    replay_ratio: float = 0.15        # Enforced >= 0.15 mixed general/polisher replay
+    replay_ratio: float = 0.15        # Enforced >= 0.15 mixed general_instruct replay
     depth_probs: Tuple[float, float, float] = (0.15, 0.50, 0.35)  # P(T=1), P(T=2), P(T=3)
     depth_loss_weights: Tuple[float, float, float] = (0.5, 1.0, 1.2)
     fsdp_sharding_strategy: str = "FULL_SHARD"
@@ -113,7 +113,7 @@ class SFTTrainConfig:
         if self.replay_ratio < MIN_MIXED_REPLAY_RATIO - 1e-9:
             raise ValueError(
                 f"replay_ratio ({self.replay_ratio:.2%}) must be >= {MIN_MIXED_REPLAY_RATIO:.0%} "
-                "to protect Dictator/Majordomo non-coding capabilities."
+                "to protect non-coding instruction and tool-calling capabilities."
             )
         if self.replay_ratio > 0.50:
             raise ValueError(f"replay_ratio ({self.replay_ratio:.2%}) unexpectedly high (>50%).")
@@ -150,7 +150,7 @@ def build_replay_mixed_batch_tags(
         raise ValueError(f"replay_ratio must be >= {MIN_MIXED_REPLAY_RATIO}")
     n_replay = max(1, int(math.ceil(batch_size * replay_ratio))) if batch_size > 1 else 0
     n_primary = max(0, batch_size - n_replay)
-    tags = ["primary_coding_math_swe"] * n_primary + ["mixed_replay_polisher_tool_json"] * n_replay
+    tags = ["primary_coding_math_swe"] * n_primary + ["mixed_replay_general_tool_json"] * n_replay
     if rng is not None:
         order = rng.permutation(len(tags))
         tags = [tags[int(i)] for i in order]

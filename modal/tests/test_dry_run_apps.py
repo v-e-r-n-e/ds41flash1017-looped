@@ -49,12 +49,18 @@ class TestDryRunAllModalApps(unittest.TestCase):
         self.assertTrue(data["vram_budget"]["fits"])
 
     def test_distill_mtp_dry_run(self) -> None:
-        proc = _run_cli("modal/distill_mtp.py", ["--dry-run", "--max-steps", "1000", "--json"])
+        proc = _run_cli("modal/distill_mtp.py", ["--dry-run", "--max-steps", "1500", "--json"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data["config"]["mtp_k"], 7)
         self.assertTrue(data["cost_estimate"]["within_budget"])
         self.assertTrue(data["vram_budget"]["fits"])
+        self.assertTrue(data["phase_a_vram_budget"]["fits"])
+        self.assertTrue(data["phase_b_vram_budget"]["fits"])
+        pb = data["phase_breakdown"]
+        self.assertEqual(pb["phase_a_num_gpus"], 4.0)
+        self.assertAlmostEqual(pb["phase_a_gpu_hours"] + pb["phase_b_gpu_hours"], pb["total_gpu_hours"], places=3)
+        self.assertAlmostEqual(data["cost_estimate"]["gpu_hours"], pb["total_gpu_hours"], places=3)
 
     def test_train_sft_dry_run_and_gate(self) -> None:
         # Dry-run succeeds without --tier2-approved and prints 300M-600M capacity + cost
@@ -103,6 +109,10 @@ class TestDryRunAllModalApps(unittest.TestCase):
                 self.assertIn(flag, eval_cmd)
             self.assertIn("DeepSeek-V4.1-Flash", eval_cmd)
             self.assertIn("enable_thinking", data["openai_probe"]["chat_template_kwargs"])
+            expected_fn = (
+                "run_vllm_eval_endpoint_remote" if profile == "vllm_loop" else "run_flare_eval_endpoint_remote"
+            )
+            self.assertEqual(data["remote_entrypoint"], expected_fn)
 
     def test_cli_refuses_budget_over_tier1_cap(self) -> None:
         proc = _run_cli(

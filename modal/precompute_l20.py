@@ -107,7 +107,7 @@ class PrecomputeConfig:
 
 
 def validate_domain_mix(domain_mix: Mapping[str, float]) -> None:
-    """Ensure domain mix sums to 1.0 and preserves >=15% general/polisher replay."""
+    """Ensure domain mix sums to 1.0 and preserves >=15% general instruction replay."""
     if not domain_mix:
         raise ValueError("domain_mix must be non-empty.")
     total = sum(domain_mix.values())
@@ -116,14 +116,14 @@ def validate_domain_mix(domain_mix: Mapping[str, float]) -> None:
     for domain, share in domain_mix.items():
         if share < 0.0:
             raise ValueError(f"Negative mix ratio for domain '{domain}': {share}")
-    required_domains = ("coding", "tool_calling", "json_structured", "general_polisher")
+    required_domains = ("coding", "tool_calling", "json_structured", "general_instruct")
     missing = [d for d in required_domains if d not in domain_mix]
     if missing:
         raise ValueError(f"domain_mix missing required mixed-replay domains: {missing}")
-    if domain_mix["general_polisher"] < MIN_MIXED_REPLAY_RATIO - 1e-9:
+    if domain_mix["general_instruct"] < MIN_MIXED_REPLAY_RATIO - 1e-9:
         raise ValueError(
-            f"general_polisher replay share ({domain_mix['general_polisher']:.2%}) "
-            f"must be >= {MIN_MIXED_REPLAY_RATIO:.0%} to prevent Dictator/Majordomo regressions."
+            f"general_instruct replay share ({domain_mix['general_instruct']:.2%}) "
+            f"must be >= {MIN_MIXED_REPLAY_RATIO:.0%} to prevent non-coding instruction/tool regressions."
         )
 
 
@@ -132,7 +132,7 @@ def build_mixed_replay_schedule(
     domain_mix: Mapping[str, float] = DEFAULT_L20_DOMAIN_MIX,
     seed: int = 42,
 ) -> List[Dict[str, Any]]:
-    """Deterministically allocate sample IDs across coding, tool-calling, JSON, and polisher."""
+    """Deterministically allocate sample IDs across coding, tool-calling, JSON, and general_instruct."""
     validate_domain_mix(domain_mix)
     rng = np.random.default_rng(seed)
     domains = list(domain_mix.keys())
@@ -144,12 +144,12 @@ def build_mixed_replay_schedule(
         assigned += c
     counts[domains[-1]] = max(0, num_samples - assigned)
 
-    # Guarantee floor for general_polisher when num_samples >= 7
+    # Guarantee floor for general_instruct when num_samples >= 7
     if num_samples >= 7:
-        min_polisher = math.ceil(num_samples * MIN_MIXED_REPLAY_RATIO)
-        if counts["general_polisher"] < min_polisher:
-            deficit = min_polisher - counts["general_polisher"]
-            counts["general_polisher"] += deficit
+        min_general = math.ceil(num_samples * MIN_MIXED_REPLAY_RATIO)
+        if counts["general_instruct"] < min_general:
+            deficit = min_general - counts["general_instruct"]
+            counts["general_instruct"] += deficit
             counts["coding"] = max(0, counts["coding"] - deficit)
 
     records: List[Dict[str, Any]] = []

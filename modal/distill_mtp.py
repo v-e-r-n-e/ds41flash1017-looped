@@ -8,10 +8,12 @@ L39 logits using Top-K KL + Cross-Entropy distillation across coding, tool-use,
 JSON, and prose prompts.
 
 Two-phase cost-optimized Modal workflow (Tier 1 <= $300):
-  - Phase A (extract): Run looped R5-A@300 consumer layers L21–L39 over cached
-    L0–L20 states to save L39 hidden states + top-128 teacher logits.
-  - Phase B (distill): Train the compact DSpark K=7 MTP draft head on 1× H200
-    against cached L39 hidden states & top-K logits (~$50–$95 total).
+  - Phase A (extract, 4× H200): Run looped R5-A@300 consumer layers L21–L39
+    (~262 GB FP8, ~65.5 GB/GPU) over cached L0–L20 states to save L39 hidden
+    states + top-128 teacher logits (~1.0 wall-hr = 4.0 GPU-hrs).
+  - Phase B (distill, 1× H200): Train the compact DSpark K=7 MTP draft head
+    directly against cached L39 hidden states & top-K logits (~12.0 GPU-hrs;
+    combined Phase A + Phase B = 16.0 GPU-hrs, ~$79 total).
 
 Usage (local dry-run & synthetic forward/backward smoke test):
   python3 modal/distill_mtp.py --dry-run
@@ -100,7 +102,8 @@ class MTPDistillConfig:
     batch_size: int = 16
     seq_len: int = 2048
     gpu_type: str = "H200"
-    num_gpus: int = 1
+    num_gpus: int = 1                 # Phase B (MTP head train) GPU count
+    phase_a_num_gpus: int = 4         # Phase A (L21-L39 teacher extract) GPU count
     tier: int = 1
     domain_mix: Tuple[Tuple[str, float], ...] = tuple(DEFAULT_MTP_DOMAIN_MIX.items())
 
@@ -432,25 +435,43 @@ def estimate_distill_cost_and_vram(
     *,
     prior_tier_spend_usd: float = 0.0,
     max_budget_usd: Optional[float] = None,
-) -> Tuple[CostEstimate, VRAMBudget]:
-    """Estimate Tier 1 cost and VRAM for DSpark K=7 MTP distillation."""
-    # ~100 distillation steps/hr on 1x H200 (Phase B) + ~1.5 hr amortized teacher extraction
-    train_hours = max(0.25, (cfg.max_steps / 100.0) / max(1, cfg.num_gpus))
-    extract_hours = min(2.0, max(0.25, cfg.max_steps / 750.0))
-    wall_hours = round(train_hours + extract_hours, 3)
+) -> Tuple[CostEstimate, VRAMBudget, VRAMBudget, Dict[str, float]]:
+    """Estimate combined Phase A (4× H200 extract) + Phase B (1× H200 train) cost & VRAM.
 
+    Explicitly bills Phase A at ``phase_a_num_gpus * phase_a_wall_hours`` GPU-hours
+    and Phase B at ``num_gpus * phase_b_wall_hours`` GPU-hours so ``distill_mtp.py``
+    and ``cost.py`` (``mtp_teacher_extract`` + ``mtp_distill_train``) match exactly.
+    """
+    # Phase A (4x H200 reading cached L20 states through L21-L39): ~1.0 wall-hr for 1500-step dataset
+    phase_a_wall_hours = round(min(1.5, max(0.15, cfg.max_steps / 1500.0)), 3)
+    phase_a_gpu_hours = round(phase_a_wall_hours * cfg.phase_a_num_gpus, 3)
+
+    # Phase B (1x H200 training compact DSpark K=7 head on cached L39 states): ~125 steps/hr/GPU
+    phase_b_wall_hours = round(max(0.25, (cfg.max_steps / 125.0) / max(1, cfg.num_gpus)), 3)
+    phase_b_gpu_hours = round(phase_b_wall_hours * cfg.num_gpus, 3)
+
+    total_gpu_hours = round(phase_a_gpu_hours + phase_b_gpu_hours, 3)
+    # Express combined GPU-hours cleanly as single-GPU equivalent hours at cfg.gpu_type rate
     estimate = estimate_job_cost(
         job_name="distill_mtp_k7",
         tier=cfg.tier,
         gpu_type=cfg.gpu_type,
-        num_gpus=cfg.num_gpus,
-        wall_hours=wall_hours,
+        num_gpus=1,
+        wall_hours=total_gpu_hours,
         prior_tier_spend_usd=prior_tier_spend_usd,
         max_budget_usd=max_budget_usd,
         storage_gb=40.0,
         storage_days=14.0,
     )
-    vram = estimate_vram_budget(
+    phase_a_vram = estimate_vram_budget(
+        workload="mtp_teacher_extract",
+        gpu_type=cfg.gpu_type,
+        num_gpus=cfg.phase_a_num_gpus,
+        seq_len=cfg.seq_len,
+        micro_batch_size=min(2, cfg.batch_size),
+        max_loop_depth=cfg.loop_depth,
+    )
+    phase_b_vram = estimate_vram_budget(
         workload="mtp_distill_train",
         gpu_type=cfg.gpu_type,
         num_gpus=cfg.num_gpus,
@@ -459,7 +480,48 @@ def estimate_distill_cost_and_vram(
         micro_batch_size=min(4, cfg.batch_size),
         max_loop_depth=cfg.loop_depth,
     )
-    return estimate, vram
+    phase_breakdown = {
+        "phase_a_num_gpus": float(cfg.phase_a_num_gpus),
+        "phase_a_wall_hours": phase_a_wall_hours,
+        "phase_a_gpu_hours": phase_a_gpu_hours,
+        "phase_b_num_gpus": float(cfg.num_gpus),
+        "phase_b_wall_hours": phase_b_wall_hours,
+        "phase_b_gpu_hours": phase_b_gpu_hours,
+        "total_gpu_hours": total_gpu_hours,
+    }
+    return estimate, phase_a_vram, phase_b_vram, phase_breakdown
+
+
+@app.function(
+    image=distill_image,
+    gpu="H200:4",
+    cpu=32.0,
+    memory=262144,
+    timeout=4 * 3600,
+    volumes={
+        WEIGHTS_MOUNT_PATH: weights_volume,
+        L20_CACHE_MOUNT_PATH: l20_cache_volume,
+        CHECKPOINTS_MOUNT_PATH: checkpoints_volume,
+    },
+    secrets=[hf_secret],
+)
+def extract_mtp_teacher_logits_remote(
+    adapter_variant: str = DEFAULT_ADAPTER_VARIANT,
+    loop_depth: int = 2,
+    top_k_logits: int = 128,
+) -> Dict[str, Any]:
+    """Phase A (4× H200): Extract looped R5-A@300 L39 hidden states & top-K logits from cached L20."""
+    import torch  # imported inside Modal GPU container
+
+    cache_dir = Path(L20_CACHE_MOUNT_PATH) / BASE_MODEL_REVISION
+    if not cache_dir.exists():
+        raise FileNotFoundError(
+            f"Precomputed L20 cache not found at {cache_dir}. Run modal/precompute_l20.py first."
+        )
+    raise NotImplementedError(
+        f"Connect Phase A L21–L39 teacher extractor (torch={torch.__version__}, "
+        f"adapter={adapter_variant}, T={loop_depth}, top_k={top_k_logits})."
+    )
 
 
 @app.function(
@@ -536,13 +598,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tier=1,
     )
     validate_mtp_domains(dict(cfg.domain_mix))
-    estimate, vram = estimate_distill_cost_and_vram(
+    estimate, phase_a_vram, phase_b_vram, phase_breakdown = estimate_distill_cost_and_vram(
         cfg,
         prior_tier_spend_usd=args.prior_tier_spend_usd,
         max_budget_usd=args.max_budget_usd,
     )
     enforce_budget_guardrails(estimate, dry_run=args.dry_run or args.local_smoke)
-    enforce_vram_budget(vram)
+    enforce_vram_budget(phase_a_vram)
+    enforce_vram_budget(phase_b_vram)
 
     payload: Dict[str, Any] = {
         "app": app.name,
@@ -551,8 +614,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "adapter_repo": ADAPTER_REPO,
         "config": asdict(cfg),
         "dry_run": args.dry_run,
+        "phase_breakdown": phase_breakdown,
         "cost_estimate": estimate.to_dict(),
-        "vram_budget": vram.to_dict(),
+        "vram_budget": phase_b_vram.to_dict(),
+        "phase_a_vram_budget": phase_a_vram.to_dict(),
+        "phase_b_vram_budget": phase_b_vram.to_dict(),
     }
     assert_no_secrets(payload, context="distill_mtp_plan")
 
@@ -563,7 +629,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            print(format_preflight_banner(estimate, vram, dry_run=True, max_steps=args.max_steps))
+            print(format_preflight_banner(estimate, phase_b_vram, dry_run=True, max_steps=args.max_steps))
             print(
                 f"Local MTP K=7 smoke test ({smoke_steps} steps): "
                 f"loss {smoke['initial_loss']:.4f} -> {smoke['final_loss']:.4f}, "
@@ -576,7 +642,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(format_preflight_banner(estimate, vram, dry_run=args.dry_run, max_steps=args.max_steps))
+        print(format_preflight_banner(estimate, phase_b_vram, dry_run=args.dry_run, max_steps=args.max_steps))
+        print(
+            f"  Phase A (Extract) : {cfg.phase_a_num_gpus}x {cfg.gpu_type} for {phase_breakdown['phase_a_wall_hours']:.2f}h "
+            f"({phase_breakdown['phase_a_gpu_hours']:.2f} GPU-hrs, peak {phase_a_vram.peak_vram_per_gpu_gb:.1f}/{phase_a_vram.gpu_vram_gb:.0f} GB/GPU)"
+        )
+        print(
+            f"  Phase B (Train)   : {cfg.num_gpus}x {cfg.gpu_type} for {phase_breakdown['phase_b_wall_hours']:.2f}h "
+            f"({phase_breakdown['phase_b_gpu_hours']:.2f} GPU-hrs, peak {phase_b_vram.peak_vram_per_gpu_gb:.1f}/{phase_b_vram.gpu_vram_gb:.0f} GB/GPU)"
+        )
         print(f"  Target Adapter    : {ADAPTER_REPO} ({cfg.adapter_variant}), T={cfg.loop_depth}, omega={cfg.loopcd_omega}")
         print(f"  DSpark Horizon    : K={cfg.mtp_k}, top_k={cfg.top_k_logits}, tau={cfg.temperature}, KL/CE={cfg.kl_weight}/{cfg.ce_weight}")
         print(f"  Domain Mix        : {dict(cfg.domain_mix)}")
@@ -590,6 +664,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"confirmation and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
+    extract_mtp_teacher_logits_remote.remote(
+        adapter_variant=cfg.adapter_variant,
+        loop_depth=cfg.loop_depth,
+        top_k_logits=cfg.top_k_logits,
+    )
     res = distill_mtp_remote.remote(
         adapter_variant=cfg.adapter_variant,
         max_steps=cfg.max_steps,

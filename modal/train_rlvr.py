@@ -8,7 +8,7 @@ rewards plus the length-efficiency reward shaping from ``PLAN.md``:
 Implements:
   - Exact length-efficiency & format-penalty reward math
   - Isolated subprocess Python unit-test verifier with hard timeout
-  - Strict JSON / tool-call schema verifier (supporting Majordomo tool contracts)
+  - Strict JSON / tool-call schema verifier (supporting production agentic tool contracts)
   - GRPO group-relative advantage normalization + DAPO asymmetric clip-higher
     (``eps_low=0.20``, ``eps_high=0.28``) + dynamic sampling (filtering zero-variance groups)
   - Full synthetic local forward/backward GRPO/DAPO smoke test + Modal 8x H200 app.

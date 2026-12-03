@@ -75,7 +75,7 @@ checkpoints_volume = modal_sdk.Volume.from_name(CHECKPOINTS_VOLUME_NAME, create_
 hf_secret = modal_sdk.Secret.from_name(HF_SECRET_NAME, required_keys=[HF_TOKEN_ENV_VAR])
 
 VALID_PROFILES: Tuple[str, ...] = ("stock", "vllm_loop", "flare_loop")
-VALID_SUITES: Tuple[str, ...] = ("all", "livecodebench", "livecodebench_104", "speed", "household")
+VALID_SUITES: Tuple[str, ...] = ("all", "livecodebench", "livecodebench_104", "speed", "regression")
 
 
 @dataclass(frozen=True)
@@ -330,16 +330,50 @@ def estimate_eval_cost_and_vram(
     },
     secrets=[hf_secret],
 )
-def run_eval_endpoint_remote(
+def run_vllm_eval_endpoint_remote(
     server_spec: Dict[str, Any],
     eval_cmd: List[str],
     max_steps: int = 104,
 ) -> Dict[str, Any]:
-    """Spin up an isolated 4-GPU Modal server, run ``eval/run_eval.py``, and tear down cleanly."""
+    """Spin up an isolated 4-GPU Modal vLLM/vllm_loop server, run ``eval/run_eval.py``, and tear down."""
     raise NotImplementedError(
-        "Live 4-GPU Modal A/B launch requires Gate 1 owner confirmation and staged volumes "
+        "Live 4-GPU Modal vLLM A/B launch requires Gate 1 owner confirmation and staged volumes "
         f"(engine={server_spec['engine']}, max_steps={max_steps}, cmd={' '.join(eval_cmd)})."
     )
+
+
+@app.function(
+    image=eval_flare_image,
+    gpu="H200:4",
+    cpu=32.0,
+    memory=393216,  # 384 GiB host RAM (188.8 GiB Engram tables + 112 GiB prefix cache + headroom)
+    timeout=4 * 3600,
+    volumes={
+        WEIGHTS_MOUNT_PATH: weights_volume,
+        CHECKPOINTS_MOUNT_PATH: checkpoints_volume,
+    },
+    secrets=[hf_secret],
+)
+def run_flare_eval_endpoint_remote(
+    server_spec: Dict[str, Any],
+    eval_cmd: List[str],
+    max_steps: int = 104,
+) -> Dict[str, Any]:
+    """Spin up an isolated 4-GPU Modal NVIDIA Flare server (stock or looped), run ``eval/run_eval.py``, and tear down."""
+    raise NotImplementedError(
+        "Live 4-GPU Modal Flare A/B launch requires Gate 1 owner confirmation and staged volumes "
+        f"(engine={server_spec['engine']}, max_steps={max_steps}, cmd={' '.join(eval_cmd)})."
+    )
+
+
+def select_remote_eval_entrypoint(server_spec: Dict[str, Any]) -> Tuple[str, Any, Any]:
+    """Dispatch to the engine-appropriate Modal container image & remote function."""
+    engine = server_spec.get("engine")
+    if engine in ("flare", "flare_loop"):
+        return ("run_flare_eval_endpoint_remote", run_flare_eval_endpoint_remote, eval_flare_image)
+    if engine == "vllm_loop":
+        return ("run_vllm_eval_endpoint_remote", run_vllm_eval_endpoint_remote, eval_vllm_image)
+    raise ValueError(f"Unsupported eval server engine '{engine}'")
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -395,6 +429,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     enforce_vram_budget(vram)
 
     server_spec = build_server_launch_spec(cfg)
+    remote_name, remote_fn, _ = select_remote_eval_entrypoint(server_spec)
     endpoint_url = f"http://127.0.0.1:{cfg.port}/v1"
     eval_cmd = build_eval_harness_command(cfg, base_url=endpoint_url)
     probe = build_openai_compatibility_probe(cfg)
@@ -403,6 +438,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "app": app.name,
         "profile": cfg.profile,
         "profile_name": cfg.resolved_profile_name(),
+        "remote_entrypoint": remote_name,
         "dry_run": args.dry_run,
         "config": asdict(cfg),
         "server_spec": server_spec,
@@ -417,7 +453,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(format_preflight_banner(estimate, vram, dry_run=args.dry_run, max_steps=cfg.max_steps))
-        print(f"  Profile           : {cfg.resolved_profile_name()} (engine={server_spec['engine']})")
+        print(f"  Profile           : {cfg.resolved_profile_name()} (engine={server_spec['engine']}, fn={remote_name})")
         print(f"  Served Model      : {cfg.served_model_name} (chat_template_kwargs.{CHAT_TEMPLATE_THINKING_KEY})")
         print(f"  Server Command    : {' '.join(server_spec['command'])}")
         print(f"  Eval Command      : {' '.join(eval_cmd)}")
@@ -431,7 +467,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"confirmation and run via Modal CLI (real_sdk={HAS_REAL_MODAL_SDK})."
         )
 
-    res = run_eval_endpoint_remote.remote(server_spec, eval_cmd, max_steps=cfg.max_steps)
+    res = remote_fn.remote(server_spec, eval_cmd, max_steps=cfg.max_steps)
     print(json.dumps(res, indent=2))
     return 0
 

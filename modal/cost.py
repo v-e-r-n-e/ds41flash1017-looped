@@ -448,11 +448,11 @@ def build_tier_cost_summary() -> Dict[str, object]:
             storage_days=7.0,
         ),
         estimate_job_cost(
-            job_name="distill_mtp (Phase A extract + Phase B K=7 train)",
+            job_name="distill_mtp (Phase A 4x H200 1h + Phase B 1x H200 12h)",
             tier=1,
             gpu_type="H200",
             num_gpus=1,
-            wall_hours=16.0,
+            wall_hours=16.0,  # 4.0 GPU-hrs Phase A + 12.0 GPU-hrs Phase B
         ),
         estimate_job_cost(
             job_name="eval_runner (4x B200 A/B stock vs vllm_loop vs flare)",

@@ -18,7 +18,13 @@ from modal.distill_mtp import (
     compute_topk_kl_ce_loss_and_grad,
     run_synthetic_mtp_smoke_test,
 )
-from modal.eval_runner import EvalRunnerConfig, build_server_launch_spec
+from modal.eval_runner import (
+    EvalRunnerConfig,
+    build_server_launch_spec,
+    eval_flare_image,
+    eval_vllm_image,
+    select_remote_eval_entrypoint,
+)
 from modal.models import (
     SyntheticRecurrentConsumer,
     Tier2AdapterConfig,
@@ -94,14 +100,14 @@ class TestPrecomputeL20(unittest.TestCase):
             "coding": 0.75,
             "tool_calling": 0.10,
             "json_structured": 0.10,
-            "general_polisher": 0.05,  # < 15% floor
+            "general_instruct": 0.05,  # < 15% floor
         }
         with self.assertRaises(ValueError):
             validate_domain_mix(bad_mix)
 
         schedule = build_mixed_replay_schedule(100)
-        polisher_count = sum(1 for r in schedule if r["domain"] == "general_polisher")
-        self.assertGreaterEqual(polisher_count, 15)
+        general_count = sum(1 for r in schedule if r["domain"] == "general_instruct")
+        self.assertGreaterEqual(general_count, 15)
 
     def test_sharded_resumable_l20_precompute(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -308,6 +314,22 @@ class TestEvalRunnerContract(unittest.TestCase):
     def test_stock_rejects_loop_depth_gt_1(self) -> None:
         with self.assertRaises(ValueError):
             EvalRunnerConfig(profile="stock", loop_depth=2).validate()
+
+    def test_remote_entrypoint_dispatches_by_engine_image(self) -> None:
+        flare_spec = build_server_launch_spec(EvalRunnerConfig(profile="flare_loop", loop_depth=2))
+        fn_name, _, img = select_remote_eval_entrypoint(flare_spec)
+        self.assertEqual(fn_name, "run_flare_eval_endpoint_remote")
+        self.assertIs(img, eval_flare_image)
+
+        stock_spec = build_server_launch_spec(EvalRunnerConfig(profile="stock", loop_depth=1))
+        fn_name_s, _, img_s = select_remote_eval_entrypoint(stock_spec)
+        self.assertEqual(fn_name_s, "run_flare_eval_endpoint_remote")
+        self.assertIs(img_s, eval_flare_image)
+
+        vllm_spec = build_server_launch_spec(EvalRunnerConfig(profile="vllm_loop", loop_depth=2))
+        fn_name_v, _, img_v = select_remote_eval_entrypoint(vllm_spec)
+        self.assertEqual(fn_name_v, "run_vllm_eval_endpoint_remote")
+        self.assertIs(img_v, eval_vllm_image)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ Owned by `modal-trainer`. Implements Tiers 1–2 Modal pipelines for `deepseek-a
 | `config.py` | Shared | Exact HF/Flare pins, `DS41_ARCH` (`4 * 5120 * 2 = 40,960 B/tok` L20 state), hard tier caps (`TIER1_MAX_USD=$300`, `TIER2_MAX_USD=$2500`), secret-leak scanner. |
 | `cost.py` | Shared | Modal H200 (`$4.54+$0.25=$4.79/hr`) & B200 (`$6.25+$0.30=$6.55/hr`) estimator, hard budget & `--tier2-approved` guardrails, per-GPU VRAM budget verifier (including ~188.8 GiB host-RAM Engram accounting). |
 | `volume_stage.py` | Tier 1 | Resumable CPU-only stager caching pinned base weights & loop adapter onto Modal Volume `dsv41-weights` with SHA-256 manifest verification. |
-| `precompute_l20.py` | Tier 1 | Single-GPU (`1× H200`) layer-streamed frozen `L0–L20` (`40 KiB/tok`) precompute onto `dsv41-l20-cache`, sharded & resumable, enforcing `≥15%` general/polisher replay. |
+| `precompute_l20.py` | Tier 1 | Single-GPU (`1× H200`) layer-streamed frozen `L0–L20` (`40 KiB/tok`) precompute onto `dsv41-l20-cache`, sharded & resumable, enforcing `≥15%` `general_instruct` replay. |
 | `distill_mtp.py` | Tier 1 | DSpark `K=7` MTP head Top-K KL + CE distillation against looped `R5-A@300` `L39` logits across coding, tool-use, JSON, and prose (with local synthetic forward/backward smoke test). |
 | `models.py` | Tier 2 | Pass-conditioned Core/Coda LoRA (`r=64–128` → `307M–593M` params), pass-conditioned MoE router adaptation (`L24–L35`), per-pass workspace EntryGates, step embeddings, LoopCD-Hidden, bit-exact `T=1` stock parity. |
 | `train_sft.py` | Tier 2 | `4×–8× H200` FSDP SFT trainer gated behind `--tier2-approved` with randomized depth `T ∈ {1, 2, 3}` and `≥15%` mixed replay. |
@@ -26,7 +26,7 @@ Rates include GPU compute + conservative container CPU/RAM overhead (`H200`: `$4
 |---|---|---|---:|---:|---:|---:|
 | **Tier 1** | `volume_stage.py` | CPU (16 vCPU, 64 GiB) | 1.5 | 0.0 | — | $24.17 (incl. 7d storage) |
 | **Tier 1** | `precompute_l20.py` (5k–10k mixed replay) | `1× H200` (141 GB) | 12.0 | 12.0 | 73.4 GB / 141 GB | $71.48 |
-| **Tier 1** | `distill_mtp.py` (DSpark K=7) | `1× H200` (141 GB) | 16.0 | 16.0 | 43.1 GB / 141 GB | $76.64 |
+| **Tier 1** | `distill_mtp.py` (Phase A `4× H200` 1h + Phase B `1× H200` 12h) | `4×` → `1× H200` | 13.0 | 16.0 | 84.1 / 43.1 GB | $76.64 |
 | **Tier 1** | `eval_runner.py` (A/B stock vs `vllm_loop` vs Flare) | `4× B200` (720 GB) | 3.0 | 12.0 | 97.4 GB / 180 GB | $78.60 |
 | **Tier 1 Total** | **Hard Cap: `$300.00`** | | | **40.0** | | **$250.89 (`≤ $300`)** |
 | **Tier 2** | `precompute_l20.py` (30k–60k traces) | `2× H200` | 18.0 | 36.0 | 45.8 GB / 141 GB | $256.44 |
