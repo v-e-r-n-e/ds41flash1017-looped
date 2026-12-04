@@ -1149,6 +1149,32 @@ class WorkspaceEntryWeights:
             ],
             label="plugin_entry_apply_call",
         )
+        if "boundary_all_reduce_fn=dsv41_mod.boundary_all_reduce," in plugin_src:
+            plugin_src = _replace_once(
+                plugin_src,
+                """                        boundary_all_reduce_fn=dsv41_mod.boundary_all_reduce,
+                        mhc_post_fn=dsv41_mod.mhc_post_tilelang,""",
+                """                        boundary_all_reduce_fn=(
+                            getattr(dsv41_mod, "boundary_all_reduce", None)
+                            or getattr(
+                                __import__(
+                                    "vllm.distributed",
+                                    fromlist=["tensor_model_parallel_all_reduce"],
+                                ),
+                                "tensor_model_parallel_all_reduce",
+                            )
+                        ),
+                        mhc_post_fn=(
+                            getattr(dsv41_mod, "mhc_post_tilelang", None)
+                            or (
+                                lambda _hs, _res, _pm, _rm: (
+                                    torch.einsum("tij,tjd->tid", _rm.float(), _res.float())
+                                    + _pm.float().unsqueeze(-1) * _hs.float().unsqueeze(-2)
+                                ).to(_res.dtype)
+                            )
+                        ),""",
+                label="plugin_vllm_034_boundary_fallback",
+            )
         ast.parse(plugin_src, filename=str(plugin_path))
         tmp_plugin = plugin_path.parent / ".plugin.py.tmp"
         tmp_plugin.write_text(plugin_src, encoding="utf-8")
