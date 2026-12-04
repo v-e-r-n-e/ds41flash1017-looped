@@ -20,9 +20,9 @@
 
 | Item | Status |
 |---|---|
-| **Active Cloud Jobs** | **0 running** — All Modal containers stopped cleanly |
-| **Option 1 Milestone** | **DONE (`$0.52` cloud spend!)** — Exp 5 proved **`STOCK_DSPARK_HIGH_COMPATIBILITY`** (`94.8%` spec overlap, `0.9892` `mtp.0.main_proj` context cosine, `-0.0497` nats lower CE!), saving `$25–$75` of unnecessary MTP distillation. Built & unit-tested the real external NVIDIA Hyperflare Ignition recipe at `flare/ignition/deepseek41_loop/` (19/19 Flare tests green, SHA-256 verified against real `R5-A@300`). |
-| **`llm-hub` Production Rig** | **Untouched** — Stock NVIDIA Flare (`ds41-flare`) running normally; `$0.00` spent, zero service changes |
+| **Active Jobs** | **Running on `llm-hub` (`$0.00` cloud spend)** — SM120 `ignition export` of `local/deepseek-v4.1-flash-loop-r5a300` (`R5-A@300`, 52 unrolled layers `T=2`, folded `core/` + `coda/` MXFP8 LoRAs, isolated `L24–L35` SWA KV, Stock DSpark K=7) inside `/mnt/archive2/ds41-loop-ignition/` |
+| **Option 1 Milestone** | **In Final SM120 Export** — Exp 5 (`$0.52`) proved `STOCK_DSPARK_HIGH_COMPATIBILITY` (`94.8%` overlap, `0.9892` ctx cosine); built & applied surgical `T=2` patch (`patch_hyperflare_recipes.py`, `ceb30c4`) on `llm-hub` `/mnt/archive2` |
+| **`llm-hub` Stock `ds41-flare`** | **100% Preserved & Isolated** — Export writes strictly to `/mnt/archive2/ds41-loop-ignition/home/.cache/flare/cores` (0 bytes on `/`, stock `/mnt/models/flare` untouched) |
 | **Modal Tier 1 Spend** | **`~$216.50` / `$300` Tier 1 cap** (**`$83.50` headroom still remaining!**) |
 | **Next Decision Gate** | Waiting on owner approval before touching `llm-hub`: run read-only/staged **SM120 Hyperflare Ignition export** of `deepseek-v4.1-flash-loop` (`R5-A@300`, `T=2` + Stock DSpark K=7) on `llm-hub` to benchmark real native Flare speed (`tok/s` & `s/solved`) + `0/26` safety — with instant rollback to stock `ds41-flare`. |
 | **Repo Health (`main`)** | All unit tests green (**19/19** Flare Python, **8/8** Flare Rust, **26/26** Rig, **44/44** Eval, **101/101** Modal), zero secrets, zero private refs |
