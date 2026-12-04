@@ -109,7 +109,7 @@ def read_safetensors_header(path: Path) -> Tuple[Dict[str, object], Dict[str, st
         if len(header_raw) < header_len:
             raise ValueError(f"{path} truncated inside safetensors JSON header")
     header = json.loads(header_raw.decode("utf-8"))
-    meta = dict(header.get("__metadata__", {}))
+    meta = dict(header.get("__metadata__") or {})
     return header, meta, 8 + header_len
 
 

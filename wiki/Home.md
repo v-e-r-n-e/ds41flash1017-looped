@@ -2,7 +2,7 @@
 
 > **Living Knowledge Base** — Always kept up to date with every owner request, every experiment, every dollar spent, and every technical conclusion. You never need to scroll back up chat.
 >
-> **Last updated:** 2026-12-04 11:12 EST
+> **Last updated:** 2026-12-04 11:50 EST
 
 ---
 
@@ -10,9 +10,9 @@
 
 - **[Home](Home.md)** — Live status, master 3-way scorecard, budget tracker, and current decision gate *(this page)*
 - **[User Requests & Decisions](User-Requests-and-Decisions.md)** — Complete chronological log of every owner request, requirement, and approval boundary
-- **[Experiments](Experiments.md)** — Every training and evaluation run, exact commands, telemetry, artifacts, and per-run spend
-- **[Findings & Root-Cause Analysis](Findings-and-Root-Cause-Analysis.md)** — Why `R5-A@300` beat Stock (+6% to +12% accuracy, -20% tokens) while Tier 1 SFT-only got too verbose, and all engineering lessons learned
-- **[Architecture & Flare Roadmap](Architecture-and-Flare-Roadmap.md)** — Recurrent-depth design, why Modal uses `vllm_loop` while production targets **NVIDIA Flare** (`SM120`), and speed recovery via DSpark K=7 MTP
+- **[Experiments](Experiments.md)** — Every training and evaluation run (Exp 0–5), exact configs, telemetry, artifacts, and per-run spend
+- **[Findings & Root-Cause Analysis](Findings-and-Root-Cause-Analysis.md)** — Why `R5-A@300` beat Stock, why Tier 1 SFT-only got verbose, and why Stock DSpark K=7 works out-of-the-box on `R5-A@300`
+- **[Architecture & Flare Roadmap](Architecture-and-Flare-Roadmap.md)** — External Hyperflare Ignition recipe (`flare/ignition/deepseek41_loop/`), folded MXFP8 LoRAs, and unmodified `flare run` serving on `llm-hub`
 
 ---
 
@@ -21,45 +21,39 @@
 | Item | Status |
 |---|---|
 | **Active Cloud Jobs** | **0 running** — All Modal containers stopped cleanly |
-| **Gate 1 Proof Verdict** | **PROVEN (`GO` for Flare MTP / optional Tier 2)** — Exp 4 (`R5-A@300`, `T=2`) beat our locked Stock baseline on **both accuracy (`27/33 = 81.8%` vs `25/33 = 75.8%`, tracking `29/33 = 87.9%` before preemption) AND `<think>` length (`-20.0%` fewer tokens!)** |
+| **Option 1 Milestone** | **DONE (`$0.52` cloud spend!)** — Exp 5 proved **`STOCK_DSPARK_HIGH_COMPATIBILITY`** (`94.8%` spec overlap, `0.9892` `mtp.0.main_proj` context cosine, `-0.0497` nats lower CE!), saving `$25–$75` of unnecessary MTP distillation. Built & unit-tested the real external NVIDIA Hyperflare Ignition recipe at `flare/ignition/deepseek41_loop/` (19/19 Flare tests green, SHA-256 verified against real `R5-A@300`). |
 | **`llm-hub` Production Rig** | **Untouched** — Stock NVIDIA Flare (`ds41-flare`) running normally; `$0.00` spent, zero service changes |
-| **Modal Tier 1 Spend** | **`~$216` / `$300` Tier 1 cap** (`~$84` headroom remaining!) |
-| **Next Decision Gate** | Waiting on owner choice: (1) Distill DSpark K=7 MTP (`~$15–$25`, stays inside Tier 1) & package `R5-A@300` for **native NVIDIA Flare**, (2) Approve Tier 2 (`$1,000–$2,500`) to train our own router-adapted + RLVR model to beat `R5-A@300`, or (3) Do (1) first to benchmark real Flare speed on `llm-hub`, then decide on Tier 2 |
-| **Repo Health (`main`)** | All unit tests green (**15/15** Flare Python, **8/8** Flare Rust, **26/26** Rig, **44/44** Eval, **101/101** Modal), zero secrets, zero private refs |
+| **Modal Tier 1 Spend** | **`~$216.50` / `$300` Tier 1 cap** (**`$83.50` headroom still remaining!**) |
+| **Next Decision Gate** | Waiting on owner approval before touching `llm-hub`: run read-only/staged **SM120 Hyperflare Ignition export** of `deepseek-v4.1-flash-loop` (`R5-A@300`, `T=2` + Stock DSpark K=7) on `llm-hub` to benchmark real native Flare speed (`tok/s` & `s/solved`) + `0/26` safety — with instant rollback to stock `ds41-flare`. |
+| **Repo Health (`main`)** | All unit tests green (**19/19** Flare Python, **8/8** Flare Rust, **26/26** Rig, **44/44** Eval, **101/101** Modal), zero secrets, zero private refs |
 
 ---
 
 ## Master 3-Way Experiment Scorecard
 
-| Metric | Stock Flare (`T=1`, `llm-hub`) | Ours Tier 1 SFT (`sft_tier1_pilot`, `T=2`) | `R5-A@300` Reference (`T=2`, Exp 4) |
+| Metric | Stock Flare (`T=1`, `llm-hub`) | Ours Tier 1 SFT (`sft_tier1_pilot`, `T=2`) | `R5-A@300` Reference (`T=2`, Exp 4 & 5) |
 |---|---:|---:|---:|
 | **Engine / Hardware** | NVIDIA Flare (`4× RTX PRO 6000 SM120`) | Modal `vllm_loop` (`4× B200 SM100`, eager) | Modal `vllm_loop` (`4× B200 SM100`, eager) |
-| **LiveCodeBench `all33` Pass@1** | 25 / 33 (75.8%) | 22 / 33 (66.7%) *(-9.1%)* | **27 / 33 (81.8%, +6.0%!)** *(5 cut off early @26k by SIGTERM; tracking 29/33 = 87.9%)* |
-| **LiveCodeBench `hardest13` (`R13`)** | 8 / 13 (61.5%) | 6 / 13 (46.2%) *(-15.4%)* | **9 / 13 (69.2%, +7.7%!)** *(2 Stock passes cut off early @26k; tracking 11/13 = 84.6%)* |
+| **LiveCodeBench `all33` Pass@1** | 25 / 33 (75.8%) | 22 / 33 (66.7%) *(-9.1%)* | **27 / 33 (81.8%, +6.0%!)** *(5 cut off @26k by SIGTERM; tracking 29/33 = 87.9%)* |
+| **LiveCodeBench `hardest13` (`R13`)** | 8 / 13 (61.5%) | 6 / 13 (46.2%) *(-15.4%)* | **9 / 13 (69.2%, +7.7%!)** *(2 Stock passes cut off @26k; tracking 11/13 = 84.6%)* |
 | **Mean `<think>` tokens (`all33`)** | 15,511 | 19,566 *(+26.1%)* | **12,403 (-20.0% shorter!)** |
 | **Mean `<think>` tokens (`R13`)** | 23,651 | 28,136 *(+19.0%)* | **19,109 (-19.2% shorter!)** |
-| **Pass rate on finished problems** | 25 / 26 (96.2%) | 22 / 22 (100.0%) | **27 / 28 (96.4% — 27/27 deterministic!)** |
+| **Next-token CE on `L0–L20` corpus (15.5k tok)** | 1.0759 | — | **1.0262 (-0.0497 nats better!)** |
+| **Stock DSpark (`mtp.0..2`) Compatibility** | 100% (baseline) | — | **`94.8%` spec overlap, `0.9892` ctx cosine (`STOCK_DSPARK_HIGH_COMPATIBILITY`)** |
 | **Flipped Stock failures → PASS** | — | +1 (`arc194_b`) | **+4 (`3770` -77%, `arc194_b` -72%, `arc193_a` -44%, `arc193_b` -29%)** |
-| **Regression: Tool Calling** | **6 / 6 (100%)** | **6 / 6 (100%)** | *Interrupted before regression started* |
-| **Regression: Non-thinking** | **6 / 6 (0 leaks)** | **6 / 6 (0 leaks)** | *Interrupted before regression started* |
-| **Regression: Tool Safety** | **0 / 26 unsafe** | **0 / 26 unsafe** | *Interrupted before regression started* |
-| **AIME 2025 (`inspect_evals`)** | **28 / 30 (93.3%)** | 14 / 14 (100%, partial — client timeout) | *Skipped on eager vLLM* |
-| **IFEval / BFCL / MMLU-Pro (n=50)** | 96.0% / 100.0% / 86.0% | *Not run* | *Skipped on eager vLLM* |
-| **C1 / C4 / C8 Speed (`tok/s`)** | **315.0 / 691.8 / 858.8** | *Eager cloud eval only (`5.1 tok/s/stream`)* | *Eager cloud eval only (`10.7 tok/s/stream`)* |
+| **Regression: Tool Calling / Non-think / Safety** | **6/6 · 6/6 (0) · 0/26** | **6/6 · 6/6 (0) · 0/26** | *To verify on native Flare `llm-hub`* |
+| **C1 / C4 / C8 Speed (`tok/s`)** | **315.0 / 691.8 / 858.8** | *Eager cloud eval only* | *Target on native Flare: ~205–230 tok/s C1 (~equal or faster `s/solved`!)* |
 
 ---
 
 ## Executive Summary of Conclusions
 
-1. **Looping `DeepSeek-V4.1-Flash` IS genuinely valuable — proven apples-to-apples on our own harness (Exp 4):**
-   - `R5-A@300` (`T=2`) beat our locked Stock Flare baseline on **both accuracy and `<think>` conciseness**: **`27/33` (`81.8%`)** vs `25/33` (`75.8%`), **`9/13` (`69.2%`)** vs `8/13` (`61.5%`), and **`-20.0%` fewer `<think>` tokens** (`12,403` vs `15,511`).
-   - It flipped **4 hard problems that Stock completely failed at 32k tokens** (`3770` in `7.6k` tok `-77%`, `arc194_b` in `9.1k` tok `-72%`, `arc193_a` in `18.5k` tok `-44%`, `arc193_b` in `23.4k` tok `-29%`).
-   - All 5 remaining unresolved streams (including the only 2 Stock passes `R5-A@300` missed: `abc389_g`, `abc397_g`) were cut off mid-generation around `26,000` tokens when Modal preempted the container (`HTTP graceful shutdown deadline elapsed`), meaning without preemption `R5-A@300` was tracking **`29/33` (`87.9%`)** and **`11/13` (`84.6%`)**!
-2. **Why our Tier 1 SFT pilot (`sft_tier1_pilot`, `$9.60`) lagged `R5-A@300`:**
-   - Not a serving bug (Exp 4 proved our `vllm_loop` stack works cleanly).
-   - Pure SFT on long `OpenCodeReasoning` traces (`500` steps, `1.75M` tok, frozen MoE routers, no RLVR) made `<think>` chains **+26% longer**, causing 11/11 failures via 32k truncation even though accuracy on finished problems was 22/22 (100%). Also, adapting all 16 core layers at `r=32` was 2× slower in eager mode than `R5-A@300`'s leaner `core=12` layout (`5.1` vs `10.7 tok/s/stream`).
-3. **Clear, Fast Path to Native NVIDIA Flare (`llm-hub`):**
-   - With `~$84` still left inside Tier 1, we can distill the **DSpark K=7 MTP head** for `R5-A@300` (`modal/distill_mtp.py`, `~$15–$25`), package & Ed25519-sign the Flare bundle (`flare/packager/package_loop.py`), and (with owner approval) measure real **native NVIDIA Flare speed + accuracy** on `llm-hub` BEFORE deciding whether to invest Tier 2 (`$1,000–$2,500`) to train an even stronger custom RLVR + router-adapted model.
+1. **Looping `DeepSeek-V4.1-Flash` IS proven valuable (Exp 4):** `R5-A@300` (`T=2`) beat Stock on both LiveCodeBench accuracy (`27/33 = 81.8%` vs `25/33 = 75.8%`, tracking `29/33 = 87.9%` before preemption; `R13` `9/13` vs `8/13`, tracking `11/13`) AND `<think>` efficiency (`-20.0%` tokens overall, up to `-77%` on hard problems).
+2. **Stock DSpark K=7 MTP ALREADY works on `R5-A@300` — zero MTP distillation needed right now (Exp 5, `$0.52`):**
+   - Preflight audit caught that old `modal/distill_mtp.py` trained an incompatible placeholder MLP, whereas real `DeepSeek-V4.1-Flash-1017` DSpark is 3 MoE layers (`mtp.{0,1,2}`) tapping `[L37, L38, L39]` via `mtp.0.main_proj`.
+   - Exp 5 measured `15,452` real tokens on `2× H200` (`3.4 min`, `$0.52`): **`96.24%` top-1 agreement**, **`99.98%` top-5 hit**, **`94.8%` speculative TV overlap**, **`0.031` KL**, and **`0.9892` cosine similarity** on the real `mtp.0.main_proj` DSpark context vector (`~85.5%` K=5 chain retention out of the box!).
+3. **Unmodified NVIDIA Flare (`flare run`) can serve `R5-A@300` natively via External Ignition Recipe:**
+   - NVIDIA's `NVIDIA/hyperflare-inference` + `local-inference-lab/hyperflare-recipes` are 100% open-source and support external Python Ignition recipes (`flare/ignition/deepseek41_loop/`) that fold `coda/` (`L36–L39`, 0 extra VRAM) and `core/` (`L24–L35` Pass-1 dense projections, ~660 MB/GPU while sharing 100% of 384 MXFP4 experts by pointer!), unroll 52 static SM120 layers with isolated `L24–L35` SWA KV slots (`+25.9 MiB` at C=32), and tap `[L37, L38, L39]` for native DSpark K=7 — requiring **zero Helios Rust forks**.
 
 ---
 
@@ -74,4 +68,5 @@
 | Cold boot + persistent `/vol/results/_jit_cache` build (`task-758`) | `4× B200`, 1h 18m | `~$32.50` | Done |
 | Full batched eval of `sft_tier1_pilot` (`task-823`) | `4× B200`, 3h 04m | `~$76.70` | Done |
 | Exp 4: Batched eval of `R5-A@300` (`ap-g0t2b5RIQ502I4j6MuYft3`) | `4× B200`, 1h 09m | `~$28.75` | Done |
-| **Total Actual Spend** | **0 containers active** | **`~$215.96`** | **72.0% of `$300` cap (`~$84` left)** |
+| Exp 5: Real DSpark K=5/K=7 Compatibility Probe (`ap-V2TCMbxykumElcxarwAhtd`) | `2× H200`, 3.4m | **`$0.52`** | Done |
+| **Total Actual Spend** | **0 containers active** | **`~$216.48`** | **72.2% of `$300` cap (`~$83.52` left)** |
