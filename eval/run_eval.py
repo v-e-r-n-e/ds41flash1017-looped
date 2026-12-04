@@ -439,6 +439,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             exec_timeout_s=args.exec_timeout,
             stream=True,
             concurrency=lcb_conc,
+            checkpoint_path=output_dir / f"{args.profile_name}_livecodebench_partial.json",
         )
         suite_results["livecodebench"] = lcb_res
         lcb_wall_per_solved = lcb_res.get("wall_clock_s_per_solved_problem")

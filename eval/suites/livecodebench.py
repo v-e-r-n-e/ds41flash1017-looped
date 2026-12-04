@@ -27,8 +27,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import zlib
 
 from eval import LCB_LOCKED_DEFAULTS
@@ -770,6 +771,7 @@ def run_livecodebench_suite(
     exec_timeout_s: float = 5.0,
     stream: bool = True,
     concurrency: int = 1,
+    checkpoint_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Execute the LiveCodeBench v6 suite and return structured accuracy & wall-clock metrics."""
     problems, dataset_source = load_lcb_problems(
@@ -777,6 +779,26 @@ def run_livecodebench_suite(
     )
     total_probs = len(problems)
     suite_start = time.perf_counter()
+    ckpt_file = Path(checkpoint_path) if checkpoint_path else None
+    ckpt_lock = threading.Lock()
+
+    def _save_partial(ordered: List[Optional[Dict[str, Any]]], done_n: int) -> None:
+        if ckpt_file is None:
+            return
+        done_recs = [r for r in ordered if r is not None]
+        passed_n = sum(1 for r in done_recs if r["passed"])
+        payload = {
+            "completed": done_n,
+            "total": total_probs,
+            "passed": passed_n,
+            "elapsed_s": round(time.perf_counter() - suite_start, 2),
+            "problems": done_recs,
+        }
+        tmp = ckpt_file.with_suffix(".tmp")
+        with ckpt_lock:
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(ckpt_file)
 
     def _eval_one(idx_prob: Tuple[int, LCBProblem]) -> Tuple[int, Dict[str, Any]]:
         idx, prob = idx_prob
@@ -825,6 +847,7 @@ def run_livecodebench_suite(
             _, rec = _eval_one((idx, prob))
             ordered_records[idx] = rec
             completed_count += 1
+            _save_partial(ordered_records, completed_count)
             status = "PASS" if rec["passed"] else "FAIL"
             print(
                 f"[lcb] {completed_count}/{total_probs} {rec['question_id']}: {status} "
@@ -839,6 +862,7 @@ def run_livecodebench_suite(
                 idx, rec = fut.result()
                 ordered_records[idx] = rec
                 completed_count += 1
+                _save_partial(ordered_records, completed_count)
                 status = "PASS" if rec["passed"] else "FAIL"
                 print(
                     f"[lcb] {completed_count}/{total_probs} {rec['question_id']}: {status} "

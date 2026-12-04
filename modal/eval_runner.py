@@ -265,6 +265,7 @@ class EvalRunnerConfig:
     inspect_tasks: Optional[str] = None
     inspect_limit: Optional[int] = None
     inspect_epochs: Optional[int] = None
+    inspect_max_connections: Optional[int] = None
     inspect_log_dir: Optional[str] = None
     output_dir: str = "results/modal_ab"
     gpu_type: str = "B200"
@@ -273,7 +274,7 @@ class EvalRunnerConfig:
     max_hours: float = 1.5
     max_steps: int = 104  # Max eval tasks/problems cap
     startup_timeout_s: float = 3600.0
-    lcb_concurrency: int = 6
+    lcb_concurrency: int = 33
     request_timeout_s: float = 1800.0
     tier: int = 1
     served_model_name: str = CANONICAL_SERVED_MODEL
@@ -302,7 +303,8 @@ class EvalRunnerConfig:
     def validate(self) -> None:
         if self.profile not in VALID_PROFILES:
             raise ValueError(f"Unsupported profile '{self.profile}'. Valid: {VALID_PROFILES}")
-        if self.suite not in VALID_SUITES:
+        suite_parts = [s.strip() for s in self.suite.split(",") if s.strip()]
+        if not suite_parts or any(s not in VALID_SUITES for s in suite_parts):
             raise ValueError(f"Unsupported suite '{self.suite}'. Valid: {VALID_SUITES}")
         if self.num_gpus != 4:
             raise ValueError(f"Isolated A/B eval runner requires 4 GPUs (TP4), got {self.num_gpus}")
@@ -558,10 +560,13 @@ def build_eval_harness_command(
         cmd.extend(["--inspect-limit", str(cfg.inspect_limit)])
     if cfg.inspect_epochs is not None:
         cmd.extend(["--inspect-epochs", str(cfg.inspect_epochs)])
+    if cfg.inspect_max_connections is not None:
+        cmd.extend(["--inspect-max-connections", str(cfg.inspect_max_connections)])
     resolved_inspect_log_dir = inspect_log_dir_override or cfg.inspect_log_dir
+    suite_tokens = {s.strip() for s in cfg.suite.split(",") if s.strip()}
     if resolved_inspect_log_dir:
         cmd.extend(["--inspect-log-dir", resolved_inspect_log_dir])
-    elif cfg.suite in ("standard", "full"):
+    elif suite_tokens & {"standard", "full"}:
         cmd.extend(["--inspect-log-dir", f"{out_dir.rstrip('/')}/inspect"])
     return cmd
 
@@ -670,7 +675,7 @@ def _rewrite_eval_cmd_for_results_dir(
     else:
         cmd.extend(["--output-dir", out_str])
 
-    suite = (_extract_flag_value(cmd, "--suite") or "").strip().lower()
+    suite_parts = {s.strip().lower() for s in (_extract_flag_value(cmd, "--suite") or "").split(",") if s.strip()}
     inspect_dir = str(profile_results_dir / "inspect")
     if "--inspect-log-dir" in cmd:
         idx = cmd.index("--inspect-log-dir")
@@ -680,7 +685,7 @@ def _rewrite_eval_cmd_for_results_dir(
                 cmd[idx + 1] = inspect_dir
         else:
             cmd.append(inspect_dir)
-    elif suite in ("standard", "full"):
+    elif suite_parts & {"standard", "full"}:
         cmd.extend(["--inspect-log-dir", inspect_dir])
 
     # Auto-wire cloned upstream LiveCodeBench bench_data inside the Modal container if present.
@@ -893,7 +898,7 @@ def execute_endpoint_eval_lifecycle(
     host: str = "127.0.0.1",
     port: int = 8000,
     startup_timeout_s: float = 3600.0,
-    eval_timeout_s: float = 4.0 * 3600.0,
+    eval_timeout_s: float = 5.0 * 3600.0,
     initial_poll_interval_s: float = 0.5,
     max_poll_interval_s: float = 5.0,
     shutdown_grace_s: float = 15.0,
@@ -1106,14 +1111,33 @@ def execute_endpoint_eval_lifecycle(
         )
         eval_out_t.start()
         eval_err_t.start()
+        commit_stop = threading.Event()
+
+        def _periodic_commit() -> None:
+            while not commit_stop.wait(600.0):
+                if volume_commit_fn is not None:
+                    try:
+                        volume_commit_fn()
+                    except Exception:
+                        pass
+
+        commit_thread: Optional[threading.Thread] = None
+        if use_modal_jit_cache and volume_commit_fn is not None:
+            commit_thread = threading.Thread(target=_periodic_commit, daemon=True)
+            commit_thread.start()
         try:
             eval_rc = eval_proc.wait(timeout=eval_timeout_s)
         except subprocess.TimeoutExpired:
+            commit_stop.set()
             _terminate_subprocess(eval_proc, grace_s=10.0)
             eval_out_t.join(timeout=5.0)
             eval_err_t.join(timeout=5.0)
             eval_log_fh.close()
             raise
+        finally:
+            commit_stop.set()
+            if commit_thread is not None:
+                commit_thread.join(timeout=2.0)
         eval_out_t.join(timeout=5.0)
         eval_err_t.join(timeout=5.0)
         eval_elapsed_s = round(time.monotonic() - t_eval_start, 3)
@@ -1172,7 +1196,7 @@ def execute_endpoint_eval_lifecycle(
     gpu="B200:4",
     cpu=32.0,
     memory=393216,  # 384 GiB host RAM (188.8 GiB Engram tables + 112 GiB prefix cache + headroom)
-    timeout=5 * 3600,
+    timeout=6 * 3600,
     volumes={
         WEIGHTS_MOUNT_PATH: weights_volume,
         CHECKPOINTS_MOUNT_PATH: checkpoints_volume,
@@ -1270,7 +1294,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--use-distilled-mtp", action="store_true")
-    parser.add_argument("--suite", default="all", choices=VALID_SUITES)
+    parser.add_argument("--suite", default="all", help="Suite name or comma-separated suites (e.g. livecodebench,regression,standard).")
     parser.add_argument(
         "--lcb-data-dir",
         default=None,
@@ -1294,6 +1318,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Epochs count forwarded to eval/run_eval.py --inspect-epochs.",
     )
     parser.add_argument(
+        "--inspect-max-connections",
+        type=int,
+        default=None,
+        help="Max concurrent HTTP connections forwarded to eval/run_eval.py --inspect-max-connections.",
+    )
+    parser.add_argument(
         "--inspect-log-dir",
         default=None,
         help="Override directory for Inspect .eval archives (defaults to /vol/results/<profile>/inspect in container).",
@@ -1304,7 +1334,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-hours", type=float, default=1.5)
     parser.add_argument("--max-steps", type=int, default=104, help="Max eval problems / tasks cap.")
     parser.add_argument("--startup-timeout", type=float, default=3600.0, help="Server readiness timeout in seconds.")
-    parser.add_argument("--lcb-concurrency", type=int, default=6, help="Concurrent LiveCodeBench requests.")
+    parser.add_argument("--lcb-concurrency", type=int, default=33, help="Concurrent LiveCodeBench requests.")
     parser.add_argument("--request-timeout", type=float, default=1800.0, help="Per-request HTTP timeout in seconds.")
     parser.add_argument("--prior-tier-spend-usd", type=float, default=0.0)
     parser.add_argument("--max-budget-usd", type=float, default=None)
@@ -1338,6 +1368,7 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
         inspect_tasks=args.inspect_tasks,
         inspect_limit=args.inspect_limit,
         inspect_epochs=args.inspect_epochs,
+        inspect_max_connections=args.inspect_max_connections,
         inspect_log_dir=args.inspect_log_dir,
         output_dir=args.output_dir,
         gpu_type=args.gpu,
@@ -1451,6 +1482,7 @@ def modal_entrypoint(
     inspect_tasks: str = "",
     inspect_limit: int = 0,
     inspect_epochs: int = 0,
+    inspect_max_connections: int = 0,
     inspect_log_dir: str = "",
     output_dir: str = "results/modal_ab",
     gpu: str = "B200",
@@ -1458,7 +1490,7 @@ def modal_entrypoint(
     max_hours: float = 1.5,
     max_steps: int = 104,
     startup_timeout: float = 3600.0,
-    lcb_concurrency: int = 6,
+    lcb_concurrency: int = 33,
     request_timeout: float = 1800.0,
     prior_tier_spend_usd: float = 0.0,
     max_budget_usd: float = 0.0,
@@ -1510,6 +1542,8 @@ def modal_entrypoint(
         argv.extend(["--inspect-limit", str(inspect_limit)])
     if inspect_epochs > 0:
         argv.extend(["--inspect-epochs", str(inspect_epochs)])
+    if inspect_max_connections > 0:
+        argv.extend(["--inspect-max-connections", str(inspect_max_connections)])
     if inspect_log_dir:
         argv.extend(["--inspect-log-dir", inspect_log_dir])
     if max_budget_usd > 0.0:
