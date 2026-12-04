@@ -4,6 +4,7 @@ Native **NVIDIA Flare** recurrent-depth looping + scaled **Modal** post-training
 
 ## Start here
 
+- **[wiki/Home.md](wiki/Home.md)** — **Live LLM-Wiki** (current status, master experiment scorecard, budget tracker, all owner requests & decisions, and root-cause conclusions — always kept up to date).
 - [PLAN.md](PLAN.md) — Architecture, Flare native loop implementation, Modal training pipeline, and the three investment tiers (`Tier 1: $150–$300`, `Tier 2: $1,000–$2,500`, `Tier 3: $5,000+`) with go/no-go acceptance gates.
 - [SWARM_BRIEF.md](SWARM_BRIEF.md) — Ready-to-run Neon `/swarm` coordinator brief, worker roster, workspace layout, and parallel workstreams.
 - [CONTEXT.md](CONTEXT.md) — Exact `llm-hub` hardware/runtime pins, `flare.env` / `runtime.env` baselines, upstream repos, and non-negotiable production serving guardrails.
@@ -11,6 +12,7 @@ Native **NVIDIA Flare** recurrent-depth looping + scaled **Modal** post-training
 ## Directory layout
 
 ```text
+wiki/    Living project LLM-Wiki (scorecard, all user requests, experiments, root-cause findings, Flare roadmap)
 flare/   NVIDIA Flare Rust runtime fork/patches + custom signed package builder ("kitchen" & "counter")
 modal/   Modal apps for L0–L20 frozen-state precompute, SFT/RLVR training, DSpark MTP distillation, and 4-GPU A/B evals
 eval/    Matched LiveCodeBench, SWE/coding, tool-use/safety regression, and tok/s wall-clock benchmarks
