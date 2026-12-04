@@ -690,6 +690,15 @@ def _replace_once(text: str, old: str, new: str, *, label: str) -> str:
     return text.replace(old, new, 1)
 
 
+def _replace_any_once(text: str, variants: list[tuple[str, str]], *, label: str) -> str:
+    for old, new in variants:
+        if text.count(old) == 1:
+            return text.replace(old, new, 1)
+    raise RuntimeError(
+        f"vllm_loop site-patch anchor '{label}' matched none of {len(variants)} variants"
+    )
+
+
 def patch_vllm_loop_dir(pkg_dir: Path) -> dict:
     pkg_dir = Path(pkg_dir)
     math_path = pkg_dir / "math_ops.py"
@@ -706,21 +715,8 @@ def patch_vllm_loop_dir(pkg_dir: Path) -> dict:
     plugin_changed = False
 
     if PATCH_MARKER not in math_src:
-        # 1. Add entry_apply_gated_rmsnorm helper and dispatch inside entry_apply
-        math_src = _replace_once(
-            math_src,
-            """def entry_apply(
-    anchor: torch.Tensor,
-    s: torch.Tensor,
-    gs: torch.Tensor,
-    gm: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    *,
-    zero_short_circuit: bool = False,
-    delta_rms_match: bool = False,
-) -> torch.Tensor:""",
-            """# DS41_GATED_RMSNORM_PATCH_V1
+        # 1. Add entry_apply_gated_rmsnorm helper and dispatch inside entry_apply (supports both vllm_loop revisions)
+        _helper_def = """# DS41_GATED_RMSNORM_PATCH_V1
 def entry_apply_gated_rmsnorm(
     anchor: torch.Tensor,
     s: torch.Tensor,
@@ -745,7 +741,24 @@ def entry_apply_gated_rmsnorm(
     return out.to(anchor.dtype)
 
 
-def entry_apply(
+"""
+        math_src = _replace_any_once(
+            math_src,
+            [
+                (
+                    """def entry_apply(
+    anchor: torch.Tensor,
+    s: torch.Tensor,
+    gs: torch.Tensor,
+    gm: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    zero_short_circuit: bool = False,
+    delta_rms_match: bool = False,
+) -> torch.Tensor:""",
+                    _helper_def
+                    + """def entry_apply(
     anchor: torch.Tensor,
     s: torch.Tensor,
     gs: torch.Tensor,
@@ -759,6 +772,34 @@ def entry_apply(
     entry_eps: float = ENTRY_EPS,
     step_embed: torch.Tensor | None = None,
 ) -> torch.Tensor:""",
+                ),
+                (
+                    """def entry_apply(
+    anchor: torch.Tensor,
+    s: torch.Tensor,
+    gs: torch.Tensor,
+    gm: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    zero_short_circuit: bool = False,
+) -> torch.Tensor:""",
+                    _helper_def
+                    + """def entry_apply(
+    anchor: torch.Tensor,
+    s: torch.Tensor,
+    gs: torch.Tensor,
+    gm: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    zero_short_circuit: bool = False,
+    entry_gate_mode: str = "sushi",
+    entry_eps: float = ENTRY_EPS,
+    step_embed: torch.Tensor | None = None,
+) -> torch.Tensor:""",
+                ),
+            ],
             label="entry_apply_sig",
         )
 
@@ -851,14 +892,28 @@ class WorkspaceEntryWeights:
         )
 
         # 3. Extend LoopAdapterBundle and its zeroed() helper
-        math_src = _replace_once(
+        math_src = _replace_any_once(
             math_src,
-            """    coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
+            [
+                (
+                    """    coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
     delta_rms_match: bool = False""",
-            """    coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
+                    """    coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
     delta_rms_match: bool = False
     entry_gate_mode: str = "sushi"
     entry_eps: float = ENTRY_EPS""",
+                ),
+                (
+                    """    coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
+
+    def entry_for_pass""",
+                    """    coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
+    entry_gate_mode: str = "sushi"
+    entry_eps: float = ENTRY_EPS
+
+    def entry_for_pass""",
+                ),
+            ],
             label="bundle_fields",
         )
 
@@ -890,14 +945,28 @@ class WorkspaceEntryWeights:
             label="bundle_zeroed_entries",
         )
 
-        math_src = _replace_once(
+        math_src = _replace_any_once(
             math_src,
-            """            delta_rms_match=self.delta_rms_match,
+            [
+                (
+                    """            delta_rms_match=self.delta_rms_match,
         )""",
-            """            delta_rms_match=self.delta_rms_match,
+                    """            delta_rms_match=self.delta_rms_match,
             entry_gate_mode=self.entry_gate_mode,
             entry_eps=self.entry_eps,
         )""",
+                ),
+                (
+                    """            core_lora={L: z_layer(v) for L, v in self.core_lora.items()},
+            coda_lora={L: z_layer(v) for L, v in self.coda_lora.items()},
+        )""",
+                    """            core_lora={L: z_layer(v) for L, v in self.core_lora.items()},
+            coda_lora={L: z_layer(v) for L, v in self.coda_lora.items()},
+            entry_gate_mode=self.entry_gate_mode,
+            entry_eps=self.entry_eps,
+        )""",
+                ),
+            ],
             label="bundle_zeroed_return",
         )
 
@@ -964,9 +1033,11 @@ class WorkspaceEntryWeights:
             label="sushi_loader_entries",
         )
 
-        math_src = _replace_once(
+        math_src = _replace_any_once(
             math_src,
-            """        entry_rank=int(meta["entry_rank"]),
+            [
+                (
+                    """        entry_rank=int(meta["entry_rank"]),
         lora_rank=int(meta["lora_rank"]),
         lora_scale=float(meta["lora_scale"]),
         control=bool(meta.get("control", False)),
@@ -975,7 +1046,7 @@ class WorkspaceEntryWeights:
         coda_lora=coda_lora,
         delta_rms_match=bool(meta.get("delta_rms_match", False)),
     )""",
-            """        entry_rank=int(meta.get("entry_rank", 0)),
+                    """        entry_rank=int(meta.get("entry_rank", 0)),
         lora_rank=int(meta["lora_rank"]),
         lora_scale=float(meta["lora_scale"]),
         control=bool(meta.get("control", False)),
@@ -986,6 +1057,28 @@ class WorkspaceEntryWeights:
         entry_gate_mode=entry_gate_mode,
         entry_eps=entry_eps,
     )""",
+                ),
+                (
+                    """        entry_rank=int(meta["entry_rank"]),
+        lora_rank=int(meta["lora_rank"]),
+        lora_scale=float(meta["lora_scale"]),
+        control=bool(meta.get("control", False)),
+        entries=entries,
+        core_lora=core_lora,
+        coda_lora=coda_lora,
+    )""",
+                    """        entry_rank=int(meta.get("entry_rank", 0)),
+        lora_rank=int(meta["lora_rank"]),
+        lora_scale=float(meta["lora_scale"]),
+        control=bool(meta.get("control", False)),
+        entries=entries,
+        core_lora=core_lora,
+        coda_lora=coda_lora,
+        entry_gate_mode=entry_gate_mode,
+        entry_eps=entry_eps,
+    )""",
+                ),
+            ],
             label="sushi_loader_return",
         )
 
@@ -996,9 +1089,11 @@ class WorkspaceEntryWeights:
         math_changed = True
 
     if PATCH_MARKER not in plugin_src:
-        plugin_src = _replace_once(
+        plugin_src = _replace_any_once(
             plugin_src,
-            """                    pass_in = entry_apply(
+            [
+                (
+                    """                    pass_in = entry_apply(
                         anchor_h,
                         s_curr,
                         ew.gs,
@@ -1008,7 +1103,7 @@ class WorkspaceEntryWeights:
                         zero_short_circuit=False,
                         delta_rms_match=bundle.delta_rms_match,
                     )""",
-            """                    # DS41_GATED_RMSNORM_PATCH_V1
+                    """                    # DS41_GATED_RMSNORM_PATCH_V1
                     pass_in = entry_apply(
                         anchor_h,
                         s_curr,
@@ -1024,6 +1119,34 @@ class WorkspaceEntryWeights:
                         entry_eps=getattr(ew, "entry_eps", getattr(bundle, "entry_eps", 1e-6)),
                         step_embed=getattr(ew, "step_embed", None),
                     )""",
+                ),
+                (
+                    """                    pass_in = entry_apply(
+                        anchor_h,
+                        s_curr,
+                        ew.gs,
+                        ew.gm,
+                        ew.a,
+                        ew.b,
+                        zero_short_circuit=False,
+                    )""",
+                    """                    # DS41_GATED_RMSNORM_PATCH_V1
+                    pass_in = entry_apply(
+                        anchor_h,
+                        s_curr,
+                        ew.gs,
+                        ew.gm,
+                        ew.a,
+                        ew.b,
+                        zero_short_circuit=False,
+                        entry_gate_mode=getattr(
+                            ew, "entry_gate_mode", getattr(bundle, "entry_gate_mode", "sushi")
+                        ),
+                        entry_eps=getattr(ew, "entry_eps", getattr(bundle, "entry_eps", 1e-6)),
+                        step_embed=getattr(ew, "step_embed", None),
+                    )""",
+                ),
+            ],
             label="plugin_entry_apply_call",
         )
         ast.parse(plugin_src, filename=str(plugin_path))
