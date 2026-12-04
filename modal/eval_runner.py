@@ -184,7 +184,10 @@ eval_vllm_image = (
         _IFEVAL_PACKAGE_SPEC,
     )
     .run_commands(_VLLM_LOOP_INSTALL_CMD)
-    .run_commands("flashinfer download-cubin")
+    .run_commands(
+        "VER=$(python3 -c 'import flashinfer; print(flashinfer.__version__)') && "
+        "(python3 -m pip install --no-deps flashinfer-cubin==\"$VER\" || python3 -m pip install --no-deps flashinfer-cubin)"
+    )
     .env(
         {
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
