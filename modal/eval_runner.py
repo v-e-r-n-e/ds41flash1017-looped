@@ -184,6 +184,7 @@ eval_vllm_image = (
         _IFEVAL_PACKAGE_SPEC,
     )
     .run_commands(_VLLM_LOOP_INSTALL_CMD)
+    .run_commands("flashinfer download-cubin")
     .env(
         {
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
