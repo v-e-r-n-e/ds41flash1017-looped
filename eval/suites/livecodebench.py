@@ -13,6 +13,7 @@ Apples-to-apples grading contract:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import io
@@ -768,15 +769,17 @@ def run_livecodebench_suite(
     float_tol: float = FLOAT_TOLERANCE,
     exec_timeout_s: float = 5.0,
     stream: bool = True,
+    concurrency: int = 1,
 ) -> Dict[str, Any]:
     """Execute the LiveCodeBench v6 suite and return structured accuracy & wall-clock metrics."""
     problems, dataset_source = load_lcb_problems(
         split=split, data_dir=data_dir, use_fixture=use_fixture
     )
-    records: List[Dict[str, Any]] = []
+    total_probs = len(problems)
     suite_start = time.perf_counter()
 
-    for prob in problems:
+    def _eval_one(idx_prob: Tuple[int, LCBProblem]) -> Tuple[int, Dict[str, Any]]:
+        idx, prob = idx_prob
         messages = _build_lcb_messages(prob)
         res = client.chat_completion(
             messages,
@@ -790,30 +793,61 @@ def run_livecodebench_suite(
         )
         code = extract_python_code(res.content, res.reasoning_content)
         grade = grade_solution(prob, code, timeout_s=exec_timeout_s, float_tol=float_tol)
-        records.append(
-            {
-                "question_id": prob.question_id,
-                "title": prob.title,
-                "difficulty": prob.difficulty,
-                "platform": prob.platform,
-                "splits": list(prob.splits),
-                "passed": grade["passed"],
-                "passed_cases": grade["passed_cases"],
-                "total_cases": grade["total_cases"],
-                "failure_reason": grade["failure_reason"],
-                "prompt_tokens": res.prompt_tokens,
-                "completion_tokens": res.completion_tokens,
-                "think_tokens": res.think_tokens,
-                "answer_tokens": res.answer_tokens,
-                "think_token_source": res.think_token_source,
-                "hit_max_tokens": res.hit_max_tokens,
-                "ttft_s": round(res.ttft_s, 6),
-                "wall_clock_s": round(res.e2e_s, 6),
-                "decode_tok_s": round(res.decode_tok_s, 3),
-                "e2e_tok_s": round(res.e2e_tok_s, 3),
-                "mtp_acceptance_rate": res.mtp_acceptance_rate,
-            }
-        )
+        rec = {
+            "question_id": prob.question_id,
+            "title": prob.title,
+            "difficulty": prob.difficulty,
+            "platform": prob.platform,
+            "splits": list(prob.splits),
+            "passed": grade["passed"],
+            "passed_cases": grade["passed_cases"],
+            "total_cases": grade["total_cases"],
+            "failure_reason": grade["failure_reason"],
+            "prompt_tokens": res.prompt_tokens,
+            "completion_tokens": res.completion_tokens,
+            "think_tokens": res.think_tokens,
+            "answer_tokens": res.answer_tokens,
+            "think_token_source": res.think_token_source,
+            "hit_max_tokens": res.hit_max_tokens,
+            "ttft_s": round(res.ttft_s, 6),
+            "wall_clock_s": round(res.e2e_s, 6),
+            "decode_tok_s": round(res.decode_tok_s, 3),
+            "e2e_tok_s": round(res.e2e_tok_s, 3),
+            "mtp_acceptance_rate": res.mtp_acceptance_rate,
+        }
+        return idx, rec
+
+    workers = max(1, int(concurrency))
+    ordered_records: List[Optional[Dict[str, Any]]] = [None] * total_probs
+    completed_count = 0
+    if workers == 1 or total_probs <= 1:
+        for idx, prob in enumerate(problems):
+            _, rec = _eval_one((idx, prob))
+            ordered_records[idx] = rec
+            completed_count += 1
+            status = "PASS" if rec["passed"] else "FAIL"
+            print(
+                f"[lcb] {completed_count}/{total_probs} {rec['question_id']}: {status} "
+                f"(think={rec['think_tokens']} tok, wall={rec['wall_clock_s']:.1f}s, "
+                f"decode={rec['decode_tok_s']:.1f} tok/s)",
+                flush=True,
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_eval_one, (idx, prob)) for idx, prob in enumerate(problems)]
+            for fut in as_completed(futs):
+                idx, rec = fut.result()
+                ordered_records[idx] = rec
+                completed_count += 1
+                status = "PASS" if rec["passed"] else "FAIL"
+                print(
+                    f"[lcb] {completed_count}/{total_probs} {rec['question_id']}: {status} "
+                    f"(think={rec['think_tokens']} tok, wall={rec['wall_clock_s']:.1f}s, "
+                    f"decode={rec['decode_tok_s']:.1f} tok/s)",
+                    flush=True,
+                )
+
+    records: List[Dict[str, Any]] = [r for r in ordered_records if r is not None]
 
     total_suite_wall_s = time.perf_counter() - suite_start
     total = len(records)

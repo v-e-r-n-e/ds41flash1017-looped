@@ -37,6 +37,7 @@ import importlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -271,7 +272,9 @@ class EvalRunnerConfig:
     port: int = 8000
     max_hours: float = 1.5
     max_steps: int = 104  # Max eval tasks/problems cap
-    startup_timeout_s: float = 900.0
+    startup_timeout_s: float = 3600.0
+    lcb_concurrency: int = 6
+    request_timeout_s: float = 1800.0
     tier: int = 1
     served_model_name: str = CANONICAL_SERVED_MODEL
 
@@ -545,6 +548,10 @@ def build_eval_harness_command(
     ]
     if cfg.lcb_data_dir:
         cmd.extend(["--lcb-data-dir", cfg.lcb_data_dir])
+    if cfg.lcb_concurrency > 1:
+        cmd.extend(["--lcb-concurrency", str(cfg.lcb_concurrency)])
+    if cfg.request_timeout_s > 0:
+        cmd.extend(["--timeout", str(int(cfg.request_timeout_s))])
     if cfg.inspect_tasks:
         cmd.extend(["--inspect-tasks", cfg.inspect_tasks])
     if cfg.inspect_limit is not None:
@@ -826,6 +833,57 @@ def download_results(summary_payload: Dict[str, Any], local_output_dir: Path) ->
     return dest
 
 
+_JIT_CACHE_DIRS: Tuple[Tuple[str, str], ...] = (
+    ("flashinfer", "/root/.cache/flashinfer"),
+    ("triton", "/root/.triton"),
+    ("vllm", "/root/.cache/vllm"),
+    ("tilelang", "/root/.cache/tilelang"),
+    ("torch_extensions", "/root/.cache/torch_extensions"),
+)
+
+
+def _sync_jit_cache_from_volume(results_root: Path) -> int:
+    """Copy persisted SM100 JIT/AutoTuner caches from Modal Volume to fast local NVMe."""
+    cache_root = results_root / "_jit_cache"
+    if not cache_root.is_dir():
+        return 0
+    restored = 0
+    for key, local_dir_str in _JIT_CACHE_DIRS:
+        src = cache_root / key
+        if not src.is_dir():
+            continue
+        dst = Path(local_dir_str)
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+            restored += 1
+        except Exception as exc:
+            print(f"[jit-cache] Warning: failed to restore {key}: {exc}", flush=True)
+    if restored:
+        print(f"[jit-cache] Restored {restored} JIT cache dir(s) from {cache_root}", flush=True)
+    return restored
+
+
+def _sync_jit_cache_to_volume(results_root: Path) -> int:
+    """Persist local NVMe JIT/AutoTuner caches onto Modal Volume for faster future boots."""
+    cache_root = results_root / "_jit_cache"
+    saved = 0
+    for key, local_dir_str in _JIT_CACHE_DIRS:
+        src = Path(local_dir_str)
+        if not src.is_dir():
+            continue
+        dst = cache_root / key
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+            saved += 1
+        except Exception as exc:
+            print(f"[jit-cache] Warning: failed to persist {key}: {exc}", flush=True)
+    if saved:
+        print(f"[jit-cache] Persisted {saved} JIT cache dir(s) to {cache_root}", flush=True)
+    return saved
+
+
 def execute_endpoint_eval_lifecycle(
     server_spec: Dict[str, Any],
     eval_cmd: Sequence[str],
@@ -834,8 +892,8 @@ def execute_endpoint_eval_lifecycle(
     results_root: Path = Path(RESULTS_MOUNT_PATH),
     host: str = "127.0.0.1",
     port: int = 8000,
-    startup_timeout_s: float = 900.0,
-    eval_timeout_s: float = 3.5 * 3600.0,
+    startup_timeout_s: float = 3600.0,
+    eval_timeout_s: float = 4.0 * 3600.0,
     initial_poll_interval_s: float = 0.5,
     max_poll_interval_s: float = 5.0,
     shutdown_grace_s: float = 15.0,
@@ -869,6 +927,13 @@ def execute_endpoint_eval_lifecycle(
     server_env = dict(os.environ)
     for k, v in server_spec.get("env", {}).items():
         server_env[str(k)] = str(v)
+
+    use_modal_jit_cache = (
+        Path(results_root) == Path(RESULTS_MOUNT_PATH)
+        and server_spec.get("engine") in ("vllm", "vllm_loop")
+    )
+    if use_modal_jit_cache:
+        _sync_jit_cache_from_volume(Path(results_root))
 
     # Fail fast before burning 4-GPU startup time if vllm_loop adapter path is missing/invalid,
     # and transparently bridge dsv41_recurrent_depth adapters into sushi-dsv41-loop-v1 staging layout.
@@ -984,27 +1049,81 @@ def execute_endpoint_eval_lifecycle(
             )
 
         startup_elapsed_s = round(time.monotonic() - t_start, 3)
+        print(
+            f"[eval_runner] Server ready at {models_url} in {startup_elapsed_s:.1f}s "
+            f"({poll_attempts} polls).",
+            flush=True,
+        )
+        if use_modal_jit_cache:
+            _sync_jit_cache_to_volume(Path(results_root))
+            if volume_commit_fn is not None:
+                volume_commit_fn()
 
-        # Phase 2: Drive eval/run_eval.py against http://127.0.0.1:<port>/v1
+        # Phase 2: Drive eval/run_eval.py against http://127.0.0.1:<port>/v1 (streaming live output)
         t_eval_start = time.monotonic()
-        eval_proc = subprocess.run(
+        eval_proc = subprocess.Popen(
             resolved_eval_cmd,
             cwd=str(workdir) if workdir is not None else None,
             env=eval_env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=eval_timeout_s,
-            check=False,
+            bufsize=1,
         )
+        eval_stdout_lines: List[str] = []
+        eval_stderr_lines: List[str] = []
+        eval_log_fh = eval_log_path.open("w", encoding="utf-8")
+        eval_log_fh.write(f"$ {' '.join(resolved_eval_cmd)}\n")
+        eval_log_fh.flush()
+        eval_log_lock = threading.Lock()
+
+        def _tee_eval_stream(pipe: Any, sink: List[str], tag: str) -> None:
+            try:
+                for line in pipe:
+                    sink.append(line)
+                    with eval_log_lock:
+                        try:
+                            eval_log_fh.write(line)
+                            eval_log_fh.flush()
+                        except ValueError:
+                            pass
+                    try:
+                        sys.stdout.write(f"[{tag}:{resolved_profile}] {line}")
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        eval_out_t = threading.Thread(
+            target=_tee_eval_stream, args=(eval_proc.stdout, eval_stdout_lines, "eval"), daemon=True
+        )
+        eval_err_t = threading.Thread(
+            target=_tee_eval_stream, args=(eval_proc.stderr, eval_stderr_lines, "eval-err"), daemon=True
+        )
+        eval_out_t.start()
+        eval_err_t.start()
+        try:
+            eval_rc = eval_proc.wait(timeout=eval_timeout_s)
+        except subprocess.TimeoutExpired:
+            _terminate_subprocess(eval_proc, grace_s=10.0)
+            eval_out_t.join(timeout=5.0)
+            eval_err_t.join(timeout=5.0)
+            eval_log_fh.close()
+            raise
+        eval_out_t.join(timeout=5.0)
+        eval_err_t.join(timeout=5.0)
         eval_elapsed_s = round(time.monotonic() - t_eval_start, 3)
 
-        eval_log_text = (
-            f"$ {' '.join(resolved_eval_cmd)}\n"
-            f"returncode={eval_proc.returncode}\n"
-            f"--- STDOUT ---\n{eval_proc.stdout}\n"
-            f"--- STDERR ---\n{eval_proc.stderr}\n"
-        )
-        eval_log_path.write_text(eval_log_text, encoding="utf-8")
+        eval_stdout_text = "".join(eval_stdout_lines)
+        eval_stderr_text = "".join(eval_stderr_lines)
+        with eval_log_lock:
+            eval_log_fh.write(f"\nreturncode={eval_rc}\n")
+            eval_log_fh.flush()
+            eval_log_fh.close()
 
         collected = collect_eval_results_summary(
             profile_results_dir,
@@ -1014,22 +1133,22 @@ def execute_endpoint_eval_lifecycle(
         )
 
         result = {
-            "status": "passed" if eval_proc.returncode == 0 else "failed",
-            "passed": eval_proc.returncode == 0,
+            "status": "passed" if eval_rc == 0 else "failed",
+            "passed": eval_rc == 0,
             "profile_name": resolved_profile,
             "engine": server_spec.get("engine"),
             "endpoint_url": f"http://{host}:{port}/v1",
             "startup_elapsed_s": startup_elapsed_s,
             "startup_poll_attempts": poll_attempts,
             "eval_elapsed_s": eval_elapsed_s,
-            "eval_returncode": eval_proc.returncode,
+            "eval_returncode": eval_rc,
             "eval_command": resolved_eval_cmd,
             "server_log_path": str(server_log_path),
             "eval_log_path": str(eval_log_path),
             "metrics": collected["metrics"],
             "summary_json_found": collected["summary_json_found"],
             "download_results": collected["download_results"],
-            "eval_stderr_tail": eval_proc.stderr.splitlines()[-20:] if eval_proc.stderr else [],
+            "eval_stderr_tail": eval_stderr_text.splitlines()[-20:] if eval_stderr_text else [],
         }
         if prepared_loop_dir is not None:
             result["prepared_loop_dir"] = str(prepared_loop_dir)
@@ -1053,7 +1172,7 @@ def execute_endpoint_eval_lifecycle(
     gpu="B200:4",
     cpu=32.0,
     memory=393216,  # 384 GiB host RAM (188.8 GiB Engram tables + 112 GiB prefix cache + headroom)
-    timeout=4 * 3600,
+    timeout=5 * 3600,
     volumes={
         WEIGHTS_MOUNT_PATH: weights_volume,
         CHECKPOINTS_MOUNT_PATH: checkpoints_volume,
@@ -1067,7 +1186,7 @@ def run_vllm_eval_endpoint_remote(
     max_steps: int = 104,
     profile_name: Optional[str] = None,
     port: int = 8000,
-    startup_timeout_s: float = 900.0,
+    startup_timeout_s: float = 3600.0,
 ) -> Dict[str, Any]:
     """Spin up an isolated 4-GPU Modal vLLM/vllm_loop server, run ``eval/run_eval.py``, commit results, and tear down."""
     res = execute_endpoint_eval_lifecycle(
@@ -1184,7 +1303,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--num-gpus", type=int, default=4)
     parser.add_argument("--max-hours", type=float, default=1.5)
     parser.add_argument("--max-steps", type=int, default=104, help="Max eval problems / tasks cap.")
-    parser.add_argument("--startup-timeout", type=float, default=900.0, help="Server readiness timeout in seconds.")
+    parser.add_argument("--startup-timeout", type=float, default=3600.0, help="Server readiness timeout in seconds.")
+    parser.add_argument("--lcb-concurrency", type=int, default=6, help="Concurrent LiveCodeBench requests.")
+    parser.add_argument("--request-timeout", type=float, default=1800.0, help="Per-request HTTP timeout in seconds.")
     parser.add_argument("--prior-tier-spend-usd", type=float, default=0.0)
     parser.add_argument("--max-budget-usd", type=float, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -1224,6 +1345,8 @@ def main(argv: Optional[Sequence[str]] = None, *, in_modal_run: bool = False) ->
         max_hours=args.max_hours,
         max_steps=args.max_steps,
         startup_timeout_s=args.startup_timeout,
+        lcb_concurrency=args.lcb_concurrency,
+        request_timeout_s=args.request_timeout,
     )
     estimate, vram = estimate_eval_cost_and_vram(
         cfg,
@@ -1334,7 +1457,9 @@ def modal_entrypoint(
     num_gpus: int = 4,
     max_hours: float = 1.5,
     max_steps: int = 104,
-    startup_timeout: float = 900.0,
+    startup_timeout: float = 3600.0,
+    lcb_concurrency: int = 6,
+    request_timeout: float = 1800.0,
     prior_tier_spend_usd: float = 0.0,
     max_budget_usd: float = 0.0,
     dry_run: bool = False,
@@ -1362,6 +1487,10 @@ def modal_entrypoint(
         str(max_steps),
         "--startup-timeout",
         str(startup_timeout),
+        "--lcb-concurrency",
+        str(lcb_concurrency),
+        "--request-timeout",
+        str(request_timeout),
         "--prior-tier-spend-usd",
         str(prior_tier_spend_usd),
     ]

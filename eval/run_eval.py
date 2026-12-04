@@ -239,6 +239,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="Per-test subprocess execution timeout in seconds (default: 5.0).",
     )
+    parser.add_argument(
+        "--lcb-concurrency",
+        type=int,
+        default=1,
+        help="Concurrent LiveCodeBench problem requests (default: 1).",
+    )
     # Speed suite controls
     parser.add_argument(
         "--speed-max-tokens",
@@ -417,6 +423,8 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
 
     if "livecodebench" in suites:
         assert client is not None
+        lcb_conc = max(1, int(getattr(args, "lcb_concurrency", 1)))
+        print(f"[eval] Starting suite: livecodebench (split={resolved_lcb_split}, concurrency={lcb_conc})", flush=True)
         lcb_res = run_livecodebench_suite(
             client,
             split=resolved_lcb_split,
@@ -430,15 +438,22 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             float_tol=args.float_tol,
             exec_timeout_s=args.exec_timeout,
             stream=True,
+            concurrency=lcb_conc,
         )
         suite_results["livecodebench"] = lcb_res
         lcb_wall_per_solved = lcb_res.get("wall_clock_s_per_solved_problem")
         (output_dir / f"{args.profile_name}_livecodebench.json").write_text(
             json.dumps(lcb_res, indent=2) + "\n", encoding="utf-8"
         )
+        print(
+            f"[eval] Finished livecodebench: {lcb_res['passed']}/{lcb_res['total']} "
+            f"({lcb_res['pass_at_1'] * 100:.1f}%), mean_think={lcb_res['mean_think_tokens']:.1f}",
+            flush=True,
+        )
 
     if "speed" in suites:
         assert client is not None
+        print(f"[eval] Starting suite: speed (concurrencies={concurrencies})", flush=True)
         speed_res = run_speed_suite(
             client,
             concurrencies=concurrencies,
@@ -455,16 +470,24 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         (output_dir / f"{args.profile_name}_speed.json").write_text(
             json.dumps(speed_res, indent=2) + "\n", encoding="utf-8"
         )
+        print("[eval] Finished speed suite.", flush=True)
 
     if "regression" in suites:
         assert client is not None
+        print("[eval] Starting suite: regression", flush=True)
         reg_res = run_regression_suite(client, seed=args.seed)
         suite_results["regression"] = reg_res
         (output_dir / f"{args.profile_name}_regression.json").write_text(
             json.dumps(reg_res, indent=2) + "\n", encoding="utf-8"
         )
+        print("[eval] Finished regression suite.", flush=True)
 
     if "standard" in suites:
+        print(
+            f"[eval] Starting suite: standard (tasks={getattr(args, 'inspect_tasks', None)}, "
+            f"limit={getattr(args, 'inspect_limit', None)})",
+            flush=True,
+        )
         std_res = run_inspect_suite(
             base_url=args.base_url,
             model=args.model,
@@ -488,6 +511,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         (output_dir / f"{args.profile_name}_standard.json").write_text(
             json.dumps(std_res, indent=2) + "\n", encoding="utf-8"
         )
+        print("[eval] Finished standard suite.", flush=True)
 
     combined: Dict[str, Any] = {
         "metadata": plan,

@@ -317,6 +317,7 @@ class OpenAICompatClient:
         self.loop_depth = loop_depth
         self.send_loop_depth = send_loop_depth
         self.extra_headers = dict(extra_headers or {})
+        self._server_rejects_loop_depth = False
 
     def _endpoint(self, path: str) -> str:
         path = path if path.startswith("/") else "/" + path
@@ -397,23 +398,39 @@ class OpenAICompatClient:
             payload["tools"] = tools
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
-        if self.loop_depth is not None and (self.send_loop_depth or self.loop_depth != 1):
+        sent_loop_depth = False
+        if (
+            self.loop_depth is not None
+            and not self._server_rejects_loop_depth
+            and (self.send_loop_depth or self.loop_depth != 1)
+        ):
             payload["loop_depth"] = int(self.loop_depth)
+            sent_loop_depth = True
         if extra_body:
             payload.update(extra_body)
 
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            self._endpoint("/v1/chat/completions"),
-            data=data,
-            headers=self._headers(accept_sse=stream),
-            method="POST",
-        )
+        def _dispatch(req_payload: Dict[str, Any]) -> ChatCompletionResult:
+            data = json.dumps(req_payload).encode("utf-8")
+            req = urllib.request.Request(
+                self._endpoint("/v1/chat/completions"),
+                data=data,
+                headers=self._headers(accept_sse=stream),
+                method="POST",
+            )
+            start = time.perf_counter()
+            if stream:
+                return self._execute_stream(req, req_payload, start)
+            return self._execute_non_stream(req, req_payload, start)
 
-        start = time.perf_counter()
-        if stream:
-            return self._execute_stream(req, payload, start)
-        return self._execute_non_stream(req, payload, start)
+        try:
+            return _dispatch(payload)
+        except urllib.error.HTTPError as exc:
+            if sent_loop_depth and exc.code in (400, 422):
+                self._server_rejects_loop_depth = True
+                retry_payload = dict(payload)
+                retry_payload.pop("loop_depth", None)
+                return _dispatch(retry_payload)
+            raise
 
     def _execute_non_stream(
         self,
