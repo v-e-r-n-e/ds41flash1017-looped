@@ -10,9 +10,10 @@ Supports:
   - Building exact `inspect eval` CLI invocations (`-M responses_api=false`,
     `--model openai/<model>`, `--model-base-url <url>/v1`,
     `--extra-body '{"chat_template_kwargs": {"enable_thinking": ...}}'`,
-    `--max-tokens 32768`, `--temperature 1.0`, `--top-p 1.0`, `--seed 42`).
+    `--max-tokens 32768`, `--temperature 1.0`, `--top-p 1.0`, `--seed 42`,
+    `--log-format json`).
   - Auto-resolving `inspect` on PATH or falling back to
-    `uvx --with inspect-evals --with openai inspect`.
+    `uvx --from inspect-ai --with inspect-evals --with git+https://github.com/josejg/instruction_following_eval --with openai inspect`.
   - Parsing both `.eval` ZIP archives (`header.json`, `reductions.json`,
     `samples/*.json`) and plain `.json` Inspect logs into normalized metrics.
   - `--dry-run` mode returning the exact planned CLI command and config without
@@ -172,6 +173,19 @@ def normalize_openai_base_url(base_url: str) -> str:
     return f"{cleaned}/v1"
 
 
+_DEFAULT_UVX_INSPECT_ARGS: Tuple[str, ...] = (
+    "--from",
+    "inspect-ai",
+    "--with",
+    "inspect-evals",
+    "--with",
+    "git+https://github.com/josejg/instruction_following_eval",
+    "--with",
+    "openai",
+    "inspect",
+)
+
+
 def resolve_inspect_prefix(
     inspect_bin: Optional[str] = None,
     *,
@@ -182,9 +196,12 @@ def resolve_inspect_prefix(
     Precedence:
       1. Explicit `inspect_bin` override (file path or shell command string).
       2. `inspect` found on PATH.
-      3. `uvx --with inspect-evals --with openai inspect` when `uvx` is on PATH.
-      4. Planned fallback `["uvx", "--with", "inspect-evals", "--with", "openai", "inspect"]`
-         with `available=False` (allows `--dry-run` without either installed).
+      3. `uvx --from inspect-ai --with inspect-evals --with git+https://github.com/josejg/instruction_following_eval --with openai inspect`
+         when `uvx` is on PATH.
+      4. Planned fallback `["uvx", "--from", "inspect-ai", "--with", "inspect-evals",
+         "--with", "git+https://github.com/josejg/instruction_following_eval",
+         "--with", "openai", "inspect"]` with `available=False` (allows `--dry-run`
+         without either installed).
     """
     which = which_fn or shutil.which
     if inspect_bin and inspect_bin.strip():
@@ -204,9 +221,9 @@ def resolve_inspect_prefix(
 
     uvx_path = which("uvx")
     if uvx_path:
-        return [uvx_path, "--with", "inspect-evals", "--with", "openai", "inspect"], True
+        return [uvx_path, *_DEFAULT_UVX_INSPECT_ARGS], True
 
-    return ["uvx", "--with", "inspect-evals", "--with", "openai", "inspect"], False
+    return ["uvx", *_DEFAULT_UVX_INSPECT_ARGS], False
 
 
 def build_inspect_eval_command(
@@ -265,6 +282,8 @@ def build_inspect_eval_command(
             str(int(seed)),
             "--max-connections",
             str(int(max_connections)),
+            "--log-format",
+            "json",
         ]
     )
     if limit is not None:
@@ -293,6 +312,7 @@ def build_inspect_eval_command(
         "limit": int(limit) if limit is not None else None,
         "epochs": int(epochs) if epochs is not None else None,
         "log_dir": str(log_dir) if log_dir else None,
+        "log_format": "json",
         "binary_prefix": prefix,
         "binary_available": binary_available,
     }
