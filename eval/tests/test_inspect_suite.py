@@ -155,7 +155,9 @@ class TestInspectCommandBuilder(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--top-p") + 1], "1.0")
         self.assertEqual(cmd[cmd.index("--seed") + 1], "42")
         self.assertEqual(cmd[cmd.index("--max-connections") + 1], "16")
+        self.assertEqual(cmd[cmd.index("--log-format") + 1], "json")
         self.assertEqual(cmd[cmd.index("--log-dir") + 1], "/tmp/inspect_logs")
+        self.assertEqual(cfg["log_format"], "json")
         self.assertTrue(cfg["binary_available"])
         self.assertTrue(cfg["enable_thinking"])
 
@@ -174,26 +176,53 @@ class TestInspectCommandBuilder(unittest.TestCase):
             which_fn=fake_which,
         )
         self.assertEqual(
-            cmd[:6],
-            ["/usr/local/bin/uvx", "--with", "inspect-evals", "--with", "openai", "inspect"],
+            cmd[:10],
+            [
+                "/usr/local/bin/uvx",
+                "--from",
+                "inspect-ai",
+                "--with",
+                "inspect-evals",
+                "--with",
+                "git+https://github.com/josejg/instruction_following_eval",
+                "--with",
+                "openai",
+                "inspect",
+            ],
         )
-        self.assertEqual(cmd[6], "eval")
-        self.assertEqual(cmd[7:9], ["inspect_evals/ifeval", "inspect_evals/bfcl"])
+        self.assertEqual(cmd[10], "eval")
+        self.assertEqual(cmd[11:13], ["inspect_evals/ifeval", "inspect_evals/bfcl"])
         self.assertEqual(cmd[cmd.index("--model-base-url") + 1], "http://127.0.0.1:8000/v1")
         self.assertEqual(
             cmd[cmd.index("--extra-body") + 1],
             '{"chat_template_kwargs": {"enable_thinking": false}}',
         )
         self.assertEqual(cmd[cmd.index("--max-tokens") + 1], "4096")
+        self.assertEqual(cmd[cmd.index("--log-format") + 1], "json")
         self.assertEqual(cmd[cmd.index("--limit") + 1], "100")
         self.assertEqual(cmd[cmd.index("--epochs") + 1], "4")
         self.assertEqual(cmd[cmd.index("--max-connections") + 1], "8")
         self.assertFalse(cfg["enable_thinking"])
+        self.assertEqual(cfg["log_format"], "json")
         self.assertTrue(cfg["binary_available"])
 
     def test_resolve_prefix_when_neither_installed_allows_dry_run(self) -> None:
         prefix, available = resolve_inspect_prefix(which_fn=lambda _: None)
-        self.assertEqual(prefix, ["uvx", "--with", "inspect-evals", "--with", "openai", "inspect"])
+        self.assertEqual(
+            prefix,
+            [
+                "uvx",
+                "--from",
+                "inspect-ai",
+                "--with",
+                "inspect-evals",
+                "--with",
+                "git+https://github.com/josejg/instruction_following_eval",
+                "--with",
+                "openai",
+                "inspect",
+            ],
+        )
         self.assertFalse(available)
 
         self.assertEqual(normalize_openai_base_url("http://host:8000"), "http://host:8000/v1")
@@ -346,6 +375,8 @@ class TestRunInspectAndRunEvalWiring(unittest.TestCase):
         self.assertIn("inspect_evals/gpqa_diamond", std_cfg["command"])
         self.assertIn("inspect_evals/mmlu_pro", std_cfg["command"])
         self.assertIn('{"chat_template_kwargs": {"enable_thinking": false}}', std_cfg["command"])
+        self.assertIn("--log-format", std_cfg["command"])
+        self.assertEqual(std_cfg["command"][std_cfg["command"].index("--log-format") + 1], "json")
         self.assertIn("--limit", std_cfg["command"])
         self.assertIn("50", std_cfg["command"])
         self.assertIn("--epochs", std_cfg["command"])

@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -55,8 +56,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
-    """Import local ``_sdk``, ``config``, and ``cost`` without colliding with third-party ``modal``."""
+def _import_local_modal_submodules() -> Tuple[Any, Any, Any, Any]:
+    """Import local ``_sdk``, ``config``, ``cost``, and ``vllm_loop_bridge`` without colliding with third-party ``modal``."""
     if __package__ in ("modal", "ds41_modal"):
         pkg = __package__
     else:
@@ -81,10 +82,13 @@ def _import_local_modal_submodules() -> Tuple[Any, Any, Any]:
         importlib.import_module(f"{pkg}._sdk"),
         importlib.import_module(f"{pkg}.config"),
         importlib.import_module(f"{pkg}.cost"),
+        importlib.import_module(f"{pkg}.vllm_loop_bridge"),
     )
 
 
-_sdk_mod, _cfg_mod, _cost_mod = _import_local_modal_submodules()
+_sdk_mod, _cfg_mod, _cost_mod, _bridge_mod = _import_local_modal_submodules()
+build_vllm_loop_site_patch_cmd = _bridge_mod.build_vllm_loop_site_patch_cmd
+prepare_vllm_loop_adapter_dir = _bridge_mod.prepare_vllm_loop_adapter_dir
 HAS_REAL_MODAL_SDK = _sdk_mod.HAS_REAL_MODAL_SDK
 is_remote_launch_allowed = _sdk_mod.is_remote_launch_allowed
 modal_sdk = _sdk_mod.modal_sdk
@@ -131,8 +135,27 @@ _EVAL_CLIENT_PACKAGES: Tuple[str, ...] = (
     "inspect-ai>=0.3.70",
     "inspect-evals>=0.3.70",
 )
+_IFEVAL_PACKAGE_SPEC = "git+https://github.com/josejg/instruction_following_eval"
+_LCB_TEST6_URL = "https://huggingface.co/datasets/livecodebench/code_generation_lite/resolve/main/test6.jsonl"
+_LCB_TEST6_DOWNLOAD_CMD = (
+    "python3 -c \""
+    "import os, shutil; "
+    "from huggingface_hub import hf_hub_download; "
+    f"dst = '{_CONTAINER_LCB_BENCH_DATA_DIR}/test6.jsonl'; "
+    "os.makedirs(os.path.dirname(dst), exist_ok=True); "
+    "src = hf_hub_download("
+    "repo_id='livecodebench/code_generation_lite', "
+    "filename='test6.jsonl', "
+    "repo_type='dataset'); "
+    "shutil.copyfile(src, dst); "
+    "sz = os.path.getsize(dst); "
+    "assert sz > 1_000_000, f'test6.jsonl too small: {sz}'; "
+    "print(f'Downloaded {dst} ({sz} bytes)')"
+    "\""
+)
 _LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
+_VLLM_LOOP_SITE_PATCH_CMD = build_vllm_loop_site_patch_cmd()
 _VLLM_LOOP_INSTALL_CMD = (
     f"git clone --depth 1 {VLLM_LOOP_GIT_REPO} /opt/mlx-stq-trainer && "
     f"git clone --depth 1 {VLLM_LOOP_EVAL_GIT_REPO} /opt/dsv41-loop-eval && "
@@ -145,6 +168,8 @@ _VLLM_LOOP_INSTALL_CMD = (
     "else "
     "  echo 'ERROR: vllm_loop plugin directory not found in upstream repos' >&2; exit 1; "
     "fi && "
+    f"{_VLLM_LOOP_SITE_PATCH_CMD} && "
+    f"{_LCB_TEST6_DOWNLOAD_CMD} && "
     "python3 -c \"import importlib.metadata as m; eps = [e.name for e in m.entry_points(group='vllm.general_plugins')]; print('vllm.general_plugins:', eps)\""
 )
 
@@ -156,6 +181,7 @@ eval_vllm_image = (
         f"vllm>={VLLM_MIN_VERSION}",
         "huggingface_hub[hf_xet]>=1.0.0",
         *_EVAL_CLIENT_PACKAGES,
+        _IFEVAL_PACKAGE_SPEC,
     )
     .run_commands(_VLLM_LOOP_INSTALL_CMD)
     .env(
@@ -766,7 +792,7 @@ def collect_eval_results_summary(
         for fpath in sorted(p for p in profile_results_dir.rglob("*") if p.is_file()):
             rel = fpath.relative_to(profile_results_dir).as_posix()
             artifacts.append({"relpath": rel, "size_bytes": fpath.stat().st_size})
-            if fpath.suffix == ".eval":
+            if fpath.suffix == ".eval" or (fpath.parent.name == "inspect" and fpath.suffix == ".json"):
                 inspect_archives.append(rel)
 
     remote_rel_dir = profile_name
@@ -840,8 +866,10 @@ def execute_endpoint_eval_lifecycle(
     for k, v in server_spec.get("env", {}).items():
         server_env[str(k)] = str(v)
 
-    # Fail fast before burning 4-GPU startup time if vllm_loop adapter path is missing/invalid.
+    # Fail fast before burning 4-GPU startup time if vllm_loop adapter path is missing/invalid,
+    # and transparently bridge dsv41_recurrent_depth adapters into sushi-dsv41-loop-v1 staging layout.
     loop_dir_env = server_spec.get("env", {}).get("DSV41_LOOP_DIR")
+    prepared_loop_dir: Optional[Path] = None
     if server_spec.get("engine") == "vllm_loop" and loop_dir_env:
         ldir = Path(str(loop_dir_env))
         missing_entries = [
@@ -856,6 +884,16 @@ def execute_endpoint_eval_lifecycle(
             if volume_commit_fn is not None:
                 volume_commit_fn()
             raise ServerStartupError(err_msg)
+        staging_root = Path(tempfile.gettempdir()) / "dsv41_vllm_loop_staged" / resolved_profile
+        try:
+            prepared_loop_dir = prepare_vllm_loop_adapter_dir(ldir, staging_dir=staging_root)
+        except Exception as exc:
+            err_msg = f"Failed to prepare vllm_loop adapter directory '{ldir}': {exc}"
+            server_log_path.write_text(err_msg + "\n", encoding="utf-8")
+            if volume_commit_fn is not None:
+                volume_commit_fn()
+            raise ServerStartupError(err_msg) from exc
+        server_env["DSV41_LOOP_DIR"] = str(prepared_loop_dir)
 
     resolved_eval_cmd = _rewrite_eval_cmd_for_results_dir(eval_cmd, profile_results_dir)
     eval_env = dict(os.environ)
@@ -989,6 +1027,8 @@ def execute_endpoint_eval_lifecycle(
             "download_results": collected["download_results"],
             "eval_stderr_tail": eval_proc.stderr.splitlines()[-20:] if eval_proc.stderr else [],
         }
+        if prepared_loop_dir is not None:
+            result["prepared_loop_dir"] = str(prepared_loop_dir)
         return result
     finally:
         teardown_info = _terminate_subprocess(server_proc, grace_s=shutdown_grace_s)
