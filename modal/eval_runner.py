@@ -157,12 +157,12 @@ _LOCAL_DIR_IGNORE: List[str] = ["__pycache__", "*.pyc", ".pytest_cache"]
 
 _VLLM_LOOP_SITE_PATCH_CMD = build_vllm_loop_site_patch_cmd()
 _VLLM_LOOP_INSTALL_CMD = (
-    f"git clone --depth 1 {VLLM_LOOP_GIT_REPO} /opt/mlx-stq-trainer && "
-    f"git clone --depth 1 {VLLM_LOOP_EVAL_GIT_REPO} /opt/dsv41-loop-eval && "
-    "if [ -f /opt/mlx-stq-trainer/vllm_loop/pyproject.toml ] || [ -f /opt/mlx-stq-trainer/vllm_loop/setup.py ]; then "
-    "  python3 -m pip install --no-deps --no-build-isolation /opt/mlx-stq-trainer/vllm_loop; "
-    "elif [ -f /opt/dsv41-loop-eval/vllm_loop/pyproject.toml ] || [ -f /opt/dsv41-loop-eval/vllm_loop/setup.py ]; then "
+    f"GIT_TERMINAL_PROMPT=0 git clone --depth 1 {VLLM_LOOP_EVAL_GIT_REPO} /opt/dsv41-loop-eval && "
+    f"(GIT_TERMINAL_PROMPT=0 git clone --depth 1 {VLLM_LOOP_GIT_REPO} /opt/mlx-stq-trainer || true) && "
+    "if [ -f /opt/dsv41-loop-eval/vllm_loop/pyproject.toml ] || [ -f /opt/dsv41-loop-eval/vllm_loop/setup.py ]; then "
     "  python3 -m pip install --no-deps --no-build-isolation /opt/dsv41-loop-eval/vllm_loop; "
+    "elif [ -f /opt/mlx-stq-trainer/vllm_loop/pyproject.toml ] || [ -f /opt/mlx-stq-trainer/vllm_loop/setup.py ]; then "
+    "  python3 -m pip install --no-deps --no-build-isolation /opt/mlx-stq-trainer/vllm_loop; "
     "elif [ -d /opt/mlx-stq-trainer/vllm_loop ]; then "
     "  python3 -m pip install --no-deps --no-build-isolation /opt/mlx-stq-trainer; "
     "else "
