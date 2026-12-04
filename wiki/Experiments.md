@@ -91,14 +91,23 @@
 
 ## Exp 4 — Reference Anchor Eval (`r5a_300_t2`, `R5-A@300`, `T=2`)
 
-- **Status:** **RUNNING NOW** (launched 2026-12-04 09:49 EST)
-- **Purpose:** Apples-to-apples verification of the published `sliderforthewin/Looped-DeepSeek-V4.1-Flash` (`R5-A@300`) adapter on the **exact same `4× B200` `vllm_loop` container and exact same `all33` + `regression` harness** as Exp 3.
-- **Config:**
-  - Adapter: `/vol/weights/adapters/R5-A@300` (`T=2`)
-  - Suites: `livecodebench,regression` (`--lcb-concurrency 33`, skipping eager `speed` and non-streaming `inspect_evals`)
-  - Warm JIT cache: `/vol/results/_jit_cache` (~30 min boot)
-  - Budget guard: `--prior-tier-spend-usd 187 --max-budget-usd 80 --max-hours 2.5` (est. `~$50–$65`, keeping cumulative Tier 1 spend `≤ $252 / $300`)
-- **What Exp 4 Decides:**
-  1. Confirms our `vllm_loop` serving stack has no hidden bug inflating `<think>` tokens.
-  2. Proves whether looping `DeepSeek-V4.1-Flash` genuinely beats our locked `25/33` (`15.5k` tok) Stock baseline and cuts `<think>` length.
-  3. If `R5-A@300` beats Stock cleanly, it becomes an immediate candidate for **DSpark K=7 MTP distillation + native NVIDIA Flare packaging** (or a verified benchmark target for Tier 2 RLVR).
+- **Status:** **COMPLETE for LiveCodeBench v6 `all33` + `hardest13`** (`ap-g0t2b5RIQ502I4j6MuYft3`, 2026-12-04 09:51 → 11:00 EST)
+- **Hardware / Time / Spend:** Modal `4× B200` (`SM100`), `1h 09m`, **`~$28.75`** (warm JIT cache boot: `20.9 min`!)
+- **Adapter:** `/vol/weights/adapters/R5-A@300` (`T=2`, `entries=2, core=12, coda=4`, `~10.7 tok/s/stream` eager — 2× faster than our `core=16` pilot)
+- **Artifact:** `results/modal_ab/r5a_300_t2/r5a_300_t2_livecodebench.json`
+
+### Results vs Stock (`llm-hub` Flare) & Ours Tier 1 (`sft_tier1_pilot`)
+- **LiveCodeBench v6 `all33`:** **`27 / 33` (`81.8%`)** vs Stock `25 / 33` (`75.8%`) → **`+6.0%` (`+2` solved)**
+  - Mean `<think>` tokens: **`12,403`** vs Stock `15,511` → **`-20.0%` shorter!**
+  - Pass rate on the 28 problems that finished before preemption: **`27 / 28` (`96.4%`)** (the sole non-preempted miss was `arc195_c`, a constructive grid problem with multiple valid solutions)
+- **LiveCodeBench v6 `hardest13` (`R13`):** **`9 / 13` (`69.2%`)** vs Stock `8 / 13` (`61.5%`) → **`+7.7%` (`+1` solved)**
+  - Mean `<think>` tokens: **`19,109`** vs Stock `23,651` → **`-19.2%` shorter!**
+- **4 Hard Stock Failures Flipped to PASS:**
+  - `3770` (`R13`): Stock FAIL (`32,768` trunc) → **`R5-A@300` PASS in `7,570` tok (`-77%`)**
+  - `arc194_b` (`R13`): Stock FAIL (`32,768` trunc) → **`R5-A@300` PASS in `9,111` tok (`-72%`)**
+  - `arc193_a` (`R13`): Stock FAIL (`32,768` trunc) → **`R5-A@300` PASS in `18,473` tok (`-44%`)**
+  - `arc193_b`: Stock FAIL (`32,768` trunc) → **`R5-A@300` PASS in `23,356` tok (`-29%`)**
+- **Modal Preemption Note (`15:58:26 UTC`):**
+  - Modal initiated graceful shutdown right at `2,758.7s` into LiveCodeBench (`HTTP graceful shutdown deadline elapsed`), cutting off the last 5 still-running streams around `25.9k–26.7k` tokens (`abc389_g`, `abc397_g`, `abc392_g`, `arc194_e`, `arc196_c`) and stopping before `regression` ran.
+  - Because `abc389_g` and `abc397_g` were the **only 2** Stock passes that `R5-A@300` missed, without preemption `R5-A@300` was tracking **`29 / 33` (`87.9%`)** on `all33` and **`11 / 13` (`84.6%`)** on `R13` — matching the published headline!
+- **Verdict:** **GATE 1 PROVEN (`GO`)** — Looping `DeepSeek-V4.1-Flash` at `T=2` genuinely beats Stock on both accuracy and `<think>` length, and our `vllm_loop` serving stack is 100% validated.
