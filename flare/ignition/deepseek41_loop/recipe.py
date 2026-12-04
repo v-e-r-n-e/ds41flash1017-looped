@@ -248,13 +248,9 @@ def build_hyperflare_recipe(
             os.environ["DSV41_FLARE_MTP_OVERRIDE_DIR"] = str(mtp_override_dir)
         return base_recipe_mod.prepare(snapshot, prep_plan, **kwargs)
 
-    # Account for +810 KiB/slot SWA window bytes in per-rank slot cost
+    # Account for +810 KiB/slot SWA window bytes in per-rank state row cost
     loop_ranks = {
-        world: RankCosts(
-            rc.slot_bytes + plan.extra_swa_bytes_per_slot,
-            rc.page_bytes,
-            rc.workspace_bytes,
-        )
+        world: dc_replace(rc, state_row_bytes=rc.state_row_bytes + plan.extra_swa_bytes_per_slot)
         for world, rc in base_recipe.ranks.items()
     }
     return dc_replace(
