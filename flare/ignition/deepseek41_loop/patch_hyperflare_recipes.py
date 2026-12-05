@@ -452,6 +452,46 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         marker="_get_loop_adapter_dir",
     )
 
+    # 6. Patch contract.py (optional CodecEncoding guard when paired with slightly older ignition)
+    ct_path = ds_dir / "contract.py"
+    if ct_path.is_file():
+        changed["contract.py"] = _replace_once(
+            ct_path,
+            target="        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),",
+            replacement="        codec_layout=(c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding) "
+            'if hasattr(c, "CodecEncoding") else None),',
+            marker='hasattr(c, "CodecEncoding")',
+        )
+
+    # 7. Patch bootstrap.py (declare loop_entry weights & Pass-1 -> Pass-0 shared-storage aliases)
+    b_path = ds_dir / "bootstrap.py"
+    if b_path.is_file():
+        changed["bootstrap.py"] = _replace_once(
+            b_path,
+            target='    weight_components = ("embedding", "norm", "head", "vision", "draft")\n'
+            '    if weights.replicated_attention is not None:\n'
+            '        weight_components += ("replicated_attention",)\n'
+            '    model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components),',
+            replacement='    weight_components = ("embedding", "norm", "head", "vision", "draft")\n'
+            '    if weights.replicated_attention is not None:\n'
+            '        weight_components += ("replicated_attention",)\n'
+            '    if getattr(weights, "loop_entry", None) is not None:\n'
+            '        weight_components += ("loop_entry",)\n'
+            '    from ignition.preparation.rebuild_manifest import declared_views, usable_weight_tensor\n'
+            '    _base_decl = declare_weights(weights, components=weight_components)\n'
+            '    _seen_storage, _alias_pairs = {}, []\n'
+            '    for _vname, _vowner, _vtensor, _vgroup, _vstorage in declared_views(_base_decl):\n'
+            '        if not usable_weight_tensor(_vtensor):\n'
+            '            continue\n'
+            '        _sig = (_vtensor.data_ptr(), _vtensor.element_size(), tuple(_vtensor.shape), tuple(_vtensor.stride()))\n'
+            '        if _sig in _seen_storage:\n'
+            '            _alias_pairs.append((_vname, _seen_storage[_sig]))\n'
+            '        else:\n'
+            '            _seen_storage[_sig] = _vname\n'
+            '    model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components, aliases=tuple(_alias_pairs)),',
+            marker="_alias_pairs",
+        )
+
     return changed
 
 
