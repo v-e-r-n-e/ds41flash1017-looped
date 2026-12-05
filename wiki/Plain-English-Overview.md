@@ -105,3 +105,24 @@ This was the hardest engineering milestone — **nobody had ever exported a recu
 2. **LoopCD-Hidden extrapolation (`h_final = h_T + ω(h_T - h_1)`) — `$0`, zero extra FLOPs:** Amplifies the refinement delta between passes with a single vector add right before layer 36.
 3. **Distill DSpark `mtp.{0,1,2}` onto `R5-A@300` — `~$20–$40` Modal H200:** Pure speed lever — could lift C1 decode another +10–20% (toward `350–380 tok/s`) without altering any answer.
 4. **Custom Tier 2 RL with unfrozen Pass-2 MoE routers — `$1,000–$2,500` Modal B200:** Lets Pass 2 route to specialized verification/compression experts instead of repeating Pass 1's routing — the main path to breaking past `R5-A@300`'s `+3–8%` ceiling.
+
+---
+
+## 6. Key Follow-Up Q&A
+
+### Who made `R5-A@300` and where did it come from?
+- **Creator:** **Jason Titus** (`@jasontitus` on GitHub / `sliderforthewin` on Hugging Face), published Dec 1, 2026 (`blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/`).
+- **Upstream artifacts:** Adapter weights at `sliderforthewin/Looped-DeepSeek-V4.1-Flash` (`R5-A@300` = run `r5a_mxfp4`, step 300), eager `vllm_loop` plugin in `jasontitus/mlx-stq-trainer`, and LiveCodeBench eval splits in `jasontitus/dsv41-loop-eval`.
+- **Our contribution on top:** Independently verifying `R5-A@300` vs. SFT, proving unmodified **Stock DSpark K=7** retains `76.5%` depth-1 acceptance (`3.10` tok/step) on looped `T=2`, and building the **first native SM120 NVIDIA Flare compiler/exporter** ([patch_hyperflare_recipes.py](../flare/ignition/deepseek41_loop/patch_hyperflare_recipes.py)) that runs it at `314–870 tok/s` with `+0 GB` extra MoE VRAM and zero Helios Rust forks.
+
+### Would spending more on training yield significantly better results?
+- **Directionally yes — up to a real retrofit ceiling, and *how* you spend matters more than raw dollars:**
+  - `R5-A@300` was a very small, budget-constrained 300-step rank-16 LoRA run (~`0.02%` of the 552B model) with **all 384 routed experts and all MoE routers frozen**. Because routers were frozen, Pass 2 mostly hits the exact same experts as Pass 1.
+  - Investing `$1,000–$2,500` into **longer multi-domain verifiable RLVR** (coding + math + STEM + tool-use + `<think>` length rewards) with **unfrozen Pass-2 MoE routers** could plausibly lift hard-reasoning gains from today's `+3–6%` toward `+6–12%` with even shorter thinking chains.
+  - Beyond a few thousand dollars, a LoRA retrofit on frozen base experts hits steep diminishing returns (and risks reward-hacking everyday chat/IFEval/BFCL).
+
+### Why hasn't DeepSeek shipped a looped model yet?
+1. **Local VRAM ceiling vs. datacenter scale (the #1 reason):** DeepSeek has thousands of GPUs — if they want 52 layers of reasoning, they can train **12 brand-new unique MoE layers** (720B total), which is strictly stronger than reusing 12 layers twice. On a fixed **384 GB local workstation** (`llm-hub`), a 720B model doesn't fit — looping gives local hardware **52-layer depth inside a 40-layer VRAM footprint (`+0 GB` extra MoE weights)**.
+2. **Dynamic `<think>` tokens vs. fixed per-token tax:** Chain-of-thought naturally spends 20 tokens on easy prompts and 25,000 on hard ones; fixed `T=2` looping pays +30% compute on *every* token (even filler words and JSON) unless you add complex adaptive halting that is hard to batch efficiently.
+3. **Serving & kernel complexity:** Recurrent passes break standard KV-cache layouts, static CUDA graphs (unless unrolled), and historically broke speculative decoding.
+4. **Pretraining stability at 500B+ scale:** Training recurrent-depth MoEs from scratch introduces activation-memory blowup, pipeline bubbles, and MoE load-balancing headaches across multi-thousand-GPU clusters.
