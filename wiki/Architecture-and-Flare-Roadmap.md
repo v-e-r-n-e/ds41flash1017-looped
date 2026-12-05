@@ -52,14 +52,13 @@ On real `llm-hub` SM120 hardware (Exp 6), native looped Flare (`T=2`) beat Stock
 
 ## 3. Ranked Roadmap to Get Even More Out of This Setup
 
-1. **Test `T=3` (`64` logical layers) — `$0` cloud spend, `+0 GB` weight VRAM:**
-   - `R5-A@300/loop.json` already ships `"passes": 3` with a trained `entry.p2` gate (`"zero_gates": {"p1": false, "p2": false}`).
-   - Pass 2 shares **both** Pass 1's folded `core/` dense MXFP8 projections **and** all 384 MXFP4 experts by pointer (`+0 GB` model weight VRAM; only `+25.9 MiB` for 12 more isolated SWA KV windows at `C=32`).
-2. **LoopCD-Hidden contrastive extrapolation (`h_final = h_T + ω(h_T - h_1)`) — `$0`, zero extra FLOPs:**
-   - Single vector add right before Coda `L36` amplifying the Pass-0 → Pass-1 latent refinement delta (already unit-tested in `flare/tests/test_loop_math_parity.py`).
+1. **Test `T=3` (`64` logical layers) + `LoopCD-Hidden (ω=0.3)` — DONE (Exp 7, `$0` cloud spend!):**
+   - Extended `flare/ignition/deepseek41_loop/patch_hyperflare_recipes.py` to support both `T=2` (52L) and `T=3` (64L) + exact FP32 `LoopCD-Hidden` (`ref=prev`/`first`), exported `v41-000060` (`T=3 + LoopCD ω=0.3`) with Pass-2 → Pass-1 weight pointer-sharing (**`71.725 GiB/rank` = only `+4 MiB` over `T=2`**, **`15.50M` KV tokens = `+0 GB` global KV**!), and proved **`87.9%` LCB `all33`**, **`84.6%` `Hardest-13`**, **`67.05 s/solved`**, **`324.3 tok/s` C1**, and **`77.07%` Stock DSpark depth-1 acceptance** (`3.130` tok/step) on unmodified `life-os/flare:f705086b`!
+2. **NVMe Migration on `llm-hub` (`$0`, cuts cold boot from `~65m → ~60s`):**
+   - Move the 5 cold HF checkpoints (`1.96 TB`) from `/mnt/models` (WD_BLACK SN8100 PCIe 5.0 NVMe) → `/mnt/archive2/cold-hf-cache/` (leaving symlinks), freeing `~2.4 TB` on NVMe for fast Flare exports (~3–5 min) and instant restarts (~60s).
 3. **Publication-grade verification (`$0` on `llm-hub`):**
    - Benchmark Stock `DeepSeek-V4.1-Flash` speed on the **same `life-os/flare:f705086b` image** (2 min) to isolate runtime vs. model speed cleanly, plus run large-`n` benchmarks (`GPQA Diamond 198`, `MMLU-Pro 500`, or `LiveCodeBench 104`) for tight `±2%` error bars.
 4. **Optional DSpark `mtp.{0,1,2}` distillation (`~$20–$40` Modal H200):**
-   - Pure speed optimization: fine-tune only the 3 tiny MTP layers to match `R5-A@300`'s `[L37, L38, L39]` representations to push C1 decode from `314` → `~350–380 tok/s` with zero logit change.
+   - Pure speed optimization: fine-tune only the 3 tiny MTP layers to push C1 decode even higher (`~350–380 tok/s`) with zero logit change.
 5. **Custom Tier 2 RL with unfrozen Pass-2 MoE routers (`$1,000–$2,500` Modal `4× B200`):**
-   - Unfreeze Pass-2 `gate.weight` routers + train longer RLVR with an explicit `<think>` length reward across coding, math, STEM, and tool-use so Pass 2 routes to specialized verification/compression experts instead of repeating Pass 1's expert choices.
+   - Combine `v41-000060`'s coding strength (`87.9%` / `84.6%` R13) with `R5-A@300`'s tool/generalist strength (`98%` BFCL, `100%` AIME, `94%` MMLU-Pro) via multi-domain RLVR + unfrozen Pass-2 routers.

@@ -68,6 +68,13 @@ This was the hardest engineering milestone — **nobody had ever exported a recu
 - Along the way, we diagnosed and fixed 5 real upstream bugs/container limits (`io_uring` locked memory, a `flashinfer` PCIe dependency bug, an `ignition` multi-GPU split-K relocation bug, schema drift on `CodecEncoding`/`async_transfers`, and Docker's `ulimit -n = 1024` file-descriptor cap at 99.9% assembly).
 - Result: **All `197/197` static SM120 CUDA graphs compiled, signed, and booted live on `http://llm-hub:8000`** with stock `ds41-flare` 100% untouched.
 
+### Step 6: Going Even Further — Testing `T=3` ("Thinking Three Times", 64 Floors) With Loop v2 (`v41-000060` + `LoopCD`, Exp 7 — `$0` cloud spend)
+We then tested the newly released **Loop v2 (`v41-000060`)** adapter running **3 passes (`T=3`, 64 floors)** plus **LoopCD-Hidden (`ω=0.3`)** (which gently amplifies the difference between Pass 2 and Pass 3 right before the final polish layers) natively on NVIDIA Flare:
+- **Zero memory blowup:** Because `DeepSeek-V4.1-Flash` stores all long-range KV memory in floors `2, 8, 14, 20` (and Pass 3 reuses Pass 2's weights by pointer), going from 52 → 64 floors added only **`+4 MB`** of weights (`71.725 GiB/GPU`) and kept **`15.50M` KV tokens** (identical to Stock's `15.47M` — completely avoiding the `+80%` KV penalty seen on Qwen4!).
+- **Huge coding breakthrough:** LiveCodeBench `all33` jumped all the way to **`29/33` (`87.9%`, `+12.1%` over Stock, `+4/-0` flips)** and **`Hardest-13` jumped to `11/13` (`84.6%`, `+23.1%` over Stock!)**, cutting 32k truncations from `7 → 2` and running **`67.05 s/solved`** (`1.60×` faster than Stock — even faster per solved problem than `T=2`!) at **`324.3 tok/s` C1** (`77.07%` Stock DSpark depth-1 acceptance!).
+- **The honest tradeoff we caught:** Because `v41-000060 T=3 + LoopCD` is specialized for deep coding/proofs, tool-calling (`BFCL`) dipped to **`88.0%`** (vs `R5-A@300 T=2`'s `98.0%` and Stock's `100.0%`), and high-concurrency C8 dropped from `870 → 743 tok/s`.
+- **Result:** You now have **two** native NVIDIA Flare looped models signed and ready alongside untouched Stock — **`R5-A@300` (`T=2`)** as the best **all-around & agentic tool-calling daily driver** (`96.8%` 4-task macro, `100%` AIME, `94%` MMLU-Pro, `98%` BFCL, `870 tok/s` C8), and **`v41-000060` (`T=3 + LoopCD`)** as the **heavy competitive-coding beast** (`87.9%` `all33`, `84.6%` `Hardest-13`, `324 tok/s` C1)!
+
 ---
 
 ## 4. The Final Result — Is It Actually Better?

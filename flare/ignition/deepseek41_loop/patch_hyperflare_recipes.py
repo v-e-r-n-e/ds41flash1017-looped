@@ -31,7 +31,7 @@ import sys
 from typing import Optional, Sequence
 
 _LOOP_HELPER_CODE = '''# SPDX-License-Identifier: Apache-2.0
-"""Native T=2 sushi-dsv41-loop-v1 (R5-A@300) adapter folding & WorkspaceEntry helpers."""
+"""Native T=2 / T=3 sushi-dsv41-loop-v1 (R5-A@300 & v41-000060) adapter folding, WorkspaceEntry & LoopCD-Hidden helpers."""
 
 from __future__ import annotations
 
@@ -70,28 +70,57 @@ def get_loop_adapter_dir() -> Optional[Path]:
     return p
 
 
-def expand_text_config_for_loop(text: dict) -> dict:
-    """Expand validated 40-layer DeepSeek-V4.1 text_config to unrolled 52-layer T=2 schedule."""
-    if text.get("num_hidden_layers") == 52:
+def get_loop_depth() -> int:
+    raw = os.environ.get("DSV41_FLARE_LOOP_DEPTH", "2").strip()
+    depth = int(raw) if raw else 2
+    if depth not in (2, 3):
+        raise ValueError(f"DSV41_FLARE_LOOP_DEPTH must be 2 or 3, got {depth}")
+    return depth
+
+
+def get_loop_cd_omega() -> float:
+    raw = os.environ.get("DSV41_FLARE_LOOP_CD_OMEGA", "0.0").strip()
+    return float(raw) if raw else 0.0
+
+
+def get_loop_cd_ref() -> str:
+    raw = os.environ.get("DSV41_FLARE_LOOP_CD_REF", "prev").strip().lower() or "prev"
+    if raw not in ("prev", "first"):
+        raise ValueError(f"DSV41_FLARE_LOOP_CD_REF must be 'prev' or 'first', got {raw!r}")
+    return raw
+
+
+def expand_text_config_for_loop(text: dict, *, loop_depth: Optional[int] = None) -> dict:
+    """Expand validated 40-layer DeepSeek-V4.1 text_config to unrolled T=2 (52L) or T=3 (64L) schedule."""
+    depth = get_loop_depth() if loop_depth is None else int(loop_depth)
+    extra_layers = (depth - 1) * CORE_LEN
+    target_layers = 40 + extra_layers
+    if text.get("num_hidden_layers") == target_layers:
         return text
     out = dict(text)
-    out["num_hidden_layers"] = 52
-    # L0..1 (0), L2..19 (ratio 2), L20..51 (ratio 1: L20..23 + Pass0 L24..35 + Pass1 L24..35 + Coda L36..39), mtp 0..2 (0)
-    out["compress_ratios"] = [0, 0] + [2] * 18 + [1] * 32 + [0, 0, 0]
+    out["num_hidden_layers"] = target_layers
+    # L0..1 (0), L2..19 (ratio 2), L20..(target_layers-1) (ratio 1), mtp 0..2 (0)
+    out["compress_ratios"] = [0, 0] + [2] * 18 + [1] * (target_layers - 20) + [0, 0, 0]
     out["kv_source_layer_ids"] = [2, 8, 14, 20]
-    out["index_source_layer_ids"] = [2, 8, 14, 20, 24, 28, 32, 36, 40, 44, 48]
+    # Every 4th layer starting at 24 through coda start (36 + extra_layers)
+    coda_virtual_start = CODA_START + extra_layers
+    out["index_source_layer_ids"] = [2, 8, 14, 20] + list(range(24, coda_virtual_start + 1, 4))
     out["candidate_source_layer_id"] = 20
-    out["dspark_target_layer_ids"] = [49, 50, 51]
+    out["dspark_target_layer_ids"] = [coda_virtual_start + 1, coda_virtual_start + 2, coda_virtual_start + 3]
     return out
 
 
-def map_virtual_layer(virtual_idx: int) -> Tuple[int, Optional[str]]:
-    """Map unrolled 52-layer index -> (base_checkpoint_layer_idx, lora_scope)."""
+def map_virtual_layer(virtual_idx: int, *, loop_depth: Optional[int] = None) -> Tuple[int, Optional[str]]:
+    """Map unrolled T=2 (52L) or T=3 (64L) index -> (base_checkpoint_layer_idx, lora_scope)."""
+    depth = get_loop_depth() if loop_depth is None else int(loop_depth)
     if virtual_idx < 36:
         return virtual_idx, None
     if virtual_idx < 48:
         return virtual_idx - CORE_LEN, "core"
-    return virtual_idx - CORE_LEN, "coda"
+    if depth == 3 and virtual_idx < 60:
+        return virtual_idx - 2 * CORE_LEN, "core_p2"
+    extra = (depth - 1) * CORE_LEN
+    return virtual_idx - extra, "coda"
 
 
 class SushiLoopAdapterBank:
@@ -105,6 +134,7 @@ class SushiLoopAdapterBank:
         if self.cfg.get("format") != "sushi-dsv41-loop-v1":
             raise ValueError(f"Unsupported loop adapter format: {self.cfg.get('format')!r}")
         self.lora_scale = float(self.cfg.get("lora_scale", 2.0))
+        self.delta_rms_match = bool(self.cfg.get("delta_rms_match", False))
         self.entry = load_file(str(self.adapter_dir / "entry.safetensors"), device="cpu")
         self.core: Dict[str, torch.Tensor] = {}
         self.coda: Dict[str, torch.Tensor] = {}
@@ -113,19 +143,32 @@ class SushiLoopAdapterBank:
         for sf in sorted((self.adapter_dir / "coda").glob("*.safetensors")):
             self.coda.update(load_file(str(sf), device="cpu"))
 
-    def build_persistent_entry_p1(self, device) -> Dict[str, torch.Tensor]:
+    def _build_entry_slot(self, slot: str, device) -> Dict[str, torch.Tensor]:
         from ignition.preparation.persistent import persistent_copy
 
-        gs_tanh = torch.tanh(self.entry["entry.p1.gs"].float()).view(1, 4, 5120).contiguous()
-        gm = self.entry["entry.p1.gm"].float().view(1, 4, 5120).contiguous()
-        mat_a = self.entry["entry.p1.a"].to(dtype=torch.bfloat16).contiguous()
-        mat_b = self.entry["entry.p1.b"].to(dtype=torch.bfloat16).contiguous()
+        gs_tanh = torch.tanh(self.entry[f"entry.{slot}.gs"].float()).view(1, 4, 5120).contiguous()
+        gm_raw = self.entry[f"entry.{slot}.gm"].float().view(1, 4, 5120).contiguous()
+        gm = torch.tanh(gm_raw) if self.delta_rms_match else gm_raw
+        mat_a = self.entry[f"entry.{slot}.a"].to(dtype=torch.bfloat16).contiguous()
+        mat_b = self.entry[f"entry.{slot}.b"].to(dtype=torch.bfloat16).contiguous()
         return {
             "gs_tanh": persistent_copy(gs_tanh.to(device=device)),
             "gm": persistent_copy(gm.to(device=device)),
             "a": persistent_copy(mat_a.to(device=device)),
             "b": persistent_copy(mat_b.to(device=device)),
         }
+
+    def build_persistent_entry_gates(self, device, *, loop_depth: Optional[int] = None) -> Dict[str, Dict[str, torch.Tensor]]:
+        depth = get_loop_depth() if loop_depth is None else int(loop_depth)
+        gates = {"p1": self._build_entry_slot("p1", device)}
+        if depth >= 3:
+            if "entry.p2.gs" not in self.entry:
+                raise KeyError("DSV41_FLARE_LOOP_DEPTH=3 requested but entry.safetensors lacks entry.p2.*")
+            gates["p2"] = self._build_entry_slot("p2", device)
+        return gates
+
+    def build_persistent_entry_p1(self, device) -> Dict[str, torch.Tensor]:
+        return self._build_entry_slot("p1", device)
 
     def compute_lora_delta_slice(
         self,
@@ -139,7 +182,7 @@ class SushiLoopAdapterBank:
         device,
     ) -> Optional[torch.Tensor]:
         """Compute exact float32 LoRA delta `[r1-r0, c1-c0]` on `device` for a checkpoint linear slice."""
-        bag = self.core if scope == "core" else self.coda
+        bag = self.core if scope in ("core", "core_p2") else self.coda
         # ckpt_prefix looks like "layers.24.attn.wq_a" -> suffix "attn.wq_a"
         parts = ckpt_prefix.split(".", 2)
         if len(parts) < 3 or parts[0] != "layers":
@@ -221,7 +264,7 @@ def apply_workspace_entry_p1_cuda(
     *,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """CUDA-graph-safe `R5-A@300` WorkspaceEntry gate (`entry.p1`) on `[N, 4, 5120]` BF16."""
+    """CUDA-graph-safe WorkspaceEntry gate (`entry.p1` or `entry.p2`) on `[N, 4, 5120]` BF16."""
     a_f = anchor.float()
     s_f = state.float()
     a_rms = torch.sqrt(a_f.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -234,6 +277,25 @@ def apply_workspace_entry_p1_cuda(
     mlp_delta = torch.matmul(torch.matmul(concat, loop_entry["a"]), loop_entry["b"]).float()
     out = a_f + loop_entry["gs_tanh"] * (s_matched - a_f) + loop_entry["gm"] * mlp_delta
     return out.to(dtype=anchor.dtype)
+
+
+def apply_loop_cd_hidden_cuda(
+    final_state: torch.Tensor,
+    ref_state: torch.Tensor,
+    omega: float,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Exact CUDA-graph-safe LoopCD-Hidden (arXiv:2610.02185), matching `dsv41_loop.math_ops.loop_cd`."""
+    if omega == 0.0:
+        return final_state
+    mf = final_state.float()
+    rf = ref_state.float()
+    pushed = mf + float(omega) * (mf - rf)
+    rms_mf = torch.sqrt(mf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    rms_pushed = torch.sqrt(pushed.pow(2).mean(dim=-1, keepdim=True) + eps)
+    out = pushed * (rms_mf / rms_pushed)
+    return out.to(dtype=final_state.dtype)
 '''
 
 
@@ -277,7 +339,7 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         marker="expand_text_config_for_loop",
     )
 
-    # 3. Patch weights.py (load loop adapter, share Pass-0 MXFP4 experts, fold core/coda LoRAs on GPU, store entry.p1)
+    # 3. Patch weights.py (load loop adapter, share Pass-0 MXFP4 experts + Pass-1 folded core for T=3, fold core/coda LoRAs, store entry gates)
     w_path = ds_dir / "weights.py"
     w1 = _replace_once(
         w_path,
@@ -290,12 +352,12 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         target="        return cls(config, shard, embedding, norm, head, layers, draft,\n"
         "                   allocated_tensor_bytes(device) - before, vision, replicated_attention)",
         replacement="        loop_entry = (\n"
-        "            loader.loop_bank.build_persistent_entry_p1(device)\n"
+        "            loader.loop_bank.build_persistent_entry_gates(device)\n"
         "            if loader.loop_bank is not None else None\n"
         "        )\n"
         "        return cls(config, shard, embedding, norm, head, layers, draft,\n"
         "                   allocated_tensor_bytes(device) - before, vision, replicated_attention, loop_entry)",
-        marker="build_persistent_entry_p1",
+        marker="build_persistent_entry_gates",
     )
     w3 = _replace_once(
         w_path,
@@ -305,7 +367,8 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         "        _loop_dir = get_loop_adapter_dir()\n"
         "        self.loop_bank = SushiLoopAdapterBank(_loop_dir) if _loop_dir is not None else None\n"
         "        self._active_lora = None\n"
-        "        self._pass0_experts = {}",
+        "        self._pass0_experts = {}\n"
+        "        self._pass1_layers = {}",
         marker="self.loop_bank",
     )
     w4 = _replace_once(
@@ -337,6 +400,8 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         "    def load_layer(self, layer, *, draft=False):\n"
         "        from .loop_t2 import map_virtual_layer\n"
         "        src_layer, lora_scope = (layer, None) if (draft or self.loop_bank is None) else map_virtual_layer(layer)\n"
+        "        if not draft and lora_scope == 'core_p2' and src_layer in self._pass1_layers:\n"
+        "            return self._pass1_layers[src_layer]\n"
         "        self._active_lora = (lora_scope, src_layer) if lora_scope is not None else None\n"
         '        prefix = f"mtp.{layer}" if draft else f"layers.{src_layer}"',
         marker="fold_lora_into_mxfp8_gpu",
@@ -360,18 +425,22 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
     w6 = _replace_once(
         w_path,
         target="        return LayerWeights(result, routed, residual, engram)",
-        replacement="        self._active_lora = None\n        return LayerWeights(result, routed, residual, engram)",
-        marker="self._active_lora = None",
+        replacement="        self._active_lora = None\n"
+        "        lw = LayerWeights(result, routed, residual, engram)\n"
+        "        if not draft and lora_scope == 'core':\n"
+        "            self._pass1_layers[src_layer] = lw\n"
+        "        return lw",
+        marker="self._pass1_layers[src_layer] = lw",
     )
     changed["weights.py"] = any((w1, w2, w3, w4, w5, w6))
 
-    # 4. Patch decoder.py (disable defer at loop boundaries 23 & 35; save anchor after 23; apply entry.p1 after 35)
+    # 4. Patch decoder.py (disable defer at loop boundaries; save anchor after 23; apply entry.p1 / entry.p2; apply LoopCD-Hidden)
     d_path = ds_dir / "decoder.py"
     d1 = _replace_once(
         d_path,
         target="            defer = (index + 1 < len(weights.layers) and weights.layers[index + 1].engram is None\n"
         "                     and index + 1 not in self.aux_layers)",
-        replacement="            _loop_boundaries = (23, 35) if getattr(weights, 'loop_entry', None) is not None else ()\n"
+        replacement="            _loop_boundaries = (23, 35, 47, 59) if getattr(weights, 'loop_entry', None) is not None else ()\n"
         "            defer = (index + 1 < len(weights.layers) and weights.layers[index + 1].engram is None\n"
         "                     and index + 1 not in self.aux_layers and index not in _loop_boundaries)",
         marker="_loop_boundaries",
@@ -381,8 +450,13 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         target="        for index, layer in enumerate(self.layers):",
         replacement="        loop_entry = getattr(self.weights, 'loop_entry', None)\n"
         "        loop_anchor = None\n"
+        "        loop_cd_ref_state = None\n"
+        "        from .loop_t2 import get_loop_depth, get_loop_cd_omega, get_loop_cd_ref\n"
+        "        _loop_depth = get_loop_depth() if loop_entry is not None else 1\n"
+        "        _loop_cd_omega = get_loop_cd_omega() if loop_entry is not None else 0.0\n"
+        "        _loop_cd_ref = get_loop_cd_ref() if loop_entry is not None else 'prev'\n"
         "        for index, layer in enumerate(self.layers):",
-        marker="loop_anchor = None",
+        marker="loop_cd_ref_state = None",
     )
     d3 = _replace_once(
         d_path,
@@ -399,14 +473,32 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         "                    loop_anchor = (incoming[0].clone(), pre_mix.clone())\n"
         "                elif index == 35:\n"
         "                    from .loop_t2 import apply_workspace_entry_p1_cuda\n"
+        "                    if _loop_cd_omega != 0.0 and (_loop_depth == 2 or _loop_cd_ref == 'first'):\n"
+        "                        loop_cd_ref_state = incoming[0].clone()\n"
         "                    anchor_h, anchor_pre = loop_anchor\n"
-        "                    incoming = (apply_workspace_entry_p1_cuda(anchor_h, incoming[0], loop_entry),)\n"
-        "                    pre_mix = anchor_pre",
-        marker="apply_workspace_entry_p1_cuda",
+        "                    _p1 = loop_entry['p1'] if 'p1' in loop_entry else loop_entry\n"
+        "                    incoming = (apply_workspace_entry_p1_cuda(anchor_h, incoming[0], _p1),)\n"
+        "                    pre_mix = anchor_pre\n"
+        "                elif index == 47:\n"
+        "                    if _loop_depth == 3:\n"
+        "                        from .loop_t2 import apply_workspace_entry_p1_cuda\n"
+        "                        if _loop_cd_omega != 0.0 and _loop_cd_ref == 'prev':\n"
+        "                            loop_cd_ref_state = incoming[0].clone()\n"
+        "                        anchor_h, anchor_pre = loop_anchor\n"
+        "                        incoming = (apply_workspace_entry_p1_cuda(anchor_h, incoming[0], loop_entry['p2']),)\n"
+        "                        pre_mix = anchor_pre\n"
+        "                    elif _loop_cd_omega != 0.0 and loop_cd_ref_state is not None:\n"
+        "                        from .loop_t2 import apply_loop_cd_hidden_cuda\n"
+        "                        incoming = (apply_loop_cd_hidden_cuda(incoming[0], loop_cd_ref_state, _loop_cd_omega),)\n"
+        "                elif index == 59 and _loop_depth == 3:\n"
+        "                    if _loop_cd_omega != 0.0 and loop_cd_ref_state is not None:\n"
+        "                        from .loop_t2 import apply_loop_cd_hidden_cuda\n"
+        "                        incoming = (apply_loop_cd_hidden_cuda(incoming[0], loop_cd_ref_state, _loop_cd_omega),)",
+        marker="apply_loop_cd_hidden_cuda",
     )
     changed["decoder.py"] = any((d1, d2, d3))
 
-    # 5. Patch recipe.py (account for +660 MB/GPU folded Pass-1 core dense weights & +810 KiB/slot SWA windows)
+    # 5. Patch recipe.py (account for +660 MB/GPU folded Pass-1 core dense weights & per-extra-pass SWA windows)
     r_path = ds_dir / "recipe.py"
     changed["recipe.py"] = _replace_once(
         r_path,
@@ -415,10 +507,10 @@ def patch_hyperflare_recipes(repo_root: Path) -> dict:
         replacement="    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),\n"
         "    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),\n"
         ")\n\n"
-        "from .loop_t2 import get_loop_adapter_dir as _get_loop_adapter_dir\n"
+        "from .loop_t2 import get_loop_adapter_dir as _get_loop_adapter_dir, get_loop_depth as _get_loop_depth\n"
         "if _get_loop_adapter_dir() is not None:\n"
         "    _extra_dev = 2_800_000_000\n"
-        "    _extra_slot = 12 * 128 * 528\n"
+        "    _extra_slot = (_get_loop_depth() - 1) * 12 * 128 * 528\n"
         "    _c0 = RECIPE.checkpoints[0]\n"
         "    _c_loop = replace(\n"
         "        _c0,\n"

@@ -69,7 +69,23 @@ Exporting `R5-A@300` (`T=2`, 52 unrolled layers) via our external Hyperflare Ign
 
 ---
 
-## 4. Infrastructure & Engineering Lessons Learned
+## 4. Exp 7 — `v41-000060` (`T=3 + LoopCD ω=0.3`, 64L) vs `R5-A@300` (`T=2`, 52L): The Coding vs. Tool-Use Tradeoff
+
+Running `v41-000060` (`T=3 + LoopCD-Hidden ω=0.3`, 64 layers) natively on NVIDIA Flare revealed a crystal-clear, genuinely actionable split:
+1. **Hard competitive coding jumped dramatically (`+12.1%` `all33`, `+23.1%` `Hardest-13`):**
+   - `all33`: `75.8%` (Stock) → `78.8%` (`T=2`) → **`87.9%` (`29/33`, `T=3 + LoopCD`)** with **`+4 / -0`** flips vs Stock and truncations slashed `7 → 2`.
+   - `Hardest-13`: `61.5%` → `69.2%` → **`84.6%` (`11/13`)**, solving nearly **2× faster per solved problem** (`104.84s` vs Stock's `203.14s`).
+2. **Frozen `L38–L39` boosted Stock DSpark K=7 acceptance EVEN AT `T=3`:**
+   - Because `v41-000060` leaves Coda `L38–L39` untouched stock weights, unmodified Stock DSpark K=7 hit **`77.07%` depth-1 acceptance** (`3.130` tok/step) — *higher* than `R5-A@300` `T=2` (`76.54%` / `3.101`) — allowing 64-layer `T=3` to hit **`324.3 tok/s` C1**!
+3. **Zero global KV-cache blowup on DeepSeek-V4.1-Flash (unlike Qwen4's `+80%`):**
+   - Because global KV caches live only in `L2, L8, L14, L20`, unrolling `40 → 64` layers retained **`15.50M` KV tokens** (vs Stock `15.47M`) and added only **`+4 MiB`** of weight tensors over `T=2` (`71.725` vs `71.721 GiB/rank`).
+4. **Why our full multi-suite harness mattered (`BFCL` caught a real tradeoff!):**
+   - `BFCL` (tool calling, `n=50`) dropped from `100.0%` (Stock) / `98.0%` (`R5-A@300 T=2`) down to **`88.0%` (`44/50`)** on `v41-000060 T=3 + LoopCD` (mirroring upstream `Agentic19`, where `R5-A@300` scored `52.6%` vs `v41-000060`'s `26.3%`).
+   - **Takeaway:** Use **`R5-A@300` (`T=2`, `ω=0.0`)** as the daily-driver generalist / agentic tool-calling server (`96.8%` macro, `100%` AIME, `94%` MMLU-Pro, `98%` BFCL, `870 tok/s` C8), and **`v41-000060` (`T=3 + LoopCD ω=0.3`)** when you want maximum hard-coding / algorithmic power (`87.9%` `all33`, `84.6%` `R13`, `324 tok/s` C1)!
+
+---
+
+## 5. Infrastructure & Engineering Lessons Learned
 
 - **NVIDIA Flare GPU architecture lock:** `ghcr.io/local-inference-lab/flare` (`gb202`) targets **`SM120`/`SM121`** workstation GPUs (`llm-hub` RTX PRO 6000 Blackwell Max-Q), NOT Modal datacenter `B200` (`SM100`) or `H200` (`SM90`). Use Modal `vllm_loop` for accuracy evals and `llm-hub` Flare for production serving & speed evals.
 - **Pure-PyTorch `deepseek_v41` + Triton speedup:** `DeepSeek-V4.1-Flash-1017` is not in HuggingFace `transformers`. Our custom pure-PyTorch loader + fused Triton MXFP4 grouped GEMM + Sinkhorn kernels sped up `2× H200` training by **57×** (`6.7 min/step` → `6.8 s/step`, `515 tok/s`).

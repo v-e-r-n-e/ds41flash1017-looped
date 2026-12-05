@@ -173,3 +173,32 @@
   - **Batch-1 `width=8` (`167,005` rounds, `517,825` emitted tokens):** **`3.101` tokens/round** (`2.101` accepted drafts/round), **`9.86 ms`/round** = **`314.6 tok/s` sustained GPU throughput**.
   - **Per-depth acceptance (`190,439` total rounds):** D1 **`76.54%`** (`145,760/190,439`), D2 **`53.03%`**, D3 **`35.24%`**, D4 **`22.70%`**, D5 **`15.39%`**, D6 **`19.84%`** (adaptive K=7), D7 **`13.41%`**.
 - **Verdict:** **FULL PRODUCTION PROOF ACHIEVED (`$0.00` extra cloud spend)** — Native looped `R5-A@300` (`T=2`) on unmodified NVIDIA Flare beats Stock Flare on LiveCodeBench (`+3.0%` `all33`, `+7.7%` `R13`), AIME 2025 (**`100.0%`**, `+6.7%`), MMLU-Pro (`+8.0%`), and 4-task macro mean (`+2.55%`) while running at **99.7% of Stock C1 speed (`314.1 tok/s`)**, **faster C8 speed (`870.4 tok/s`)**, **`1.53×–3.19×` faster wall-clock `s/solved`**, and **0/26 tool safety**.
+
+---
+
+## Exp 7 — Native SM120 NVIDIA Flare `v41-000060` (`T=3` + `LoopCD-Hidden ω=0.3`, 64 Layers)
+
+- **Status:** **COMPLETE & SERVING LIVE** (`ds41-flare-loop-v41-t3-cd03` on `http://llm-hub:8000`, 2026-12-05 12:33 → 18:21 EST)
+- **Adapter:** `sliderforthewin/Looped-DeepSeek-V4.1-Flash` root (`v41-000060` / Open-Channel `v4.1`, `core=[24..35]`, `coda=[36, 37]` with **`L38–L39` 100% frozen stock**, `passes=3`, `entry.p1` + `entry.p2`, **`LoopCD-Hidden ω=0.3, ref=prev`**)
+- **Hardware / Engine:** `4× NVIDIA RTX PRO 6000 Blackwell Max-Q (SM120)` on `llm-hub`, unmodified `life-os/flare:f705086b`, core `1bae0e1088993b9b82de08f59de5be5a34e42170/gb202-tp4-202612051901` (`197` static 64-layer CUDA graphs, `12,942` kernels, **`71.725 GiB/rank`** weights = only `+4 MiB` over `T=2` thanks to Pass-2 → Pass-1 pointer-sharing!, **`52.0 GiB` / `15.50M` KV tokens** = `+0 GB` global KV!, `98 GiB` host prefix cache, Stock DSpark K=7 tapping `[61, 62, 63]`)
+- **Cloud Spend:** **`$0.00`**
+- **Artifacts:**
+  - `results/llm_hub_looped_flare_v41_t3/looped_flare_v41_t3_cd03_combined_eval.json`
+  - `results/llm_hub_t3_vs_stock/report.md` & `report.json`
+
+### Results vs Stock (`Exp 0`) & `R5-A@300` `T=2` (`Exp 6`)
+- **LiveCodeBench v6 `all33` (`C=1`, `seed=42`, `32k`):** **`29 / 33` (`87.9%`, `+12.1%` vs Stock, `+9.1%` vs `T=2`!)**, mean `<think>` **`14,926` tok** (`-3.8%` vs Stock), only **`2` truncations** (down from `7` Stock / `6` `T=2`), **`67.05 s/solved`** (`-37.6%` / `1.60×` faster than Stock's `107.51s`, and faster than `T=2`'s `70.17s`!), mean decode `274.3 tok/s` (peak `396.1 tok/s`)
+- **LiveCodeBench v6 `hardest13` (`R13`):** **`11 / 13` (`84.6%`, `+23.1%` vs Stock, `+15.4%` vs `T=2`!)**, mean `<think>` **`22,293` tok**, **`104.84 s/solved`** (`-48.4%` / **`1.94×` faster** than Stock's `203.14s`!)
+- **LiveCodeBench Flips vs Stock (`+4 / -0` — ZERO regressions!):** Flipped `arc193_b` (`32,768 → 20,805`), `arc193_a` (`32,768 → 26,347`), `arc194_b` (`32,768 → 30,683`), `3770` (`32,768 → 25,432`)
+- **Standard `inspect_evals` (`n=30–50`):**
+  - `AIME 2025`: **`28/30` (`93.3%`, `10.14 s/sol`)** — tied Stock (`93.3%`), below `T=2`'s `100.0%`
+  - `IFEval`: **`97.5%` (`1.51 s/sol`)** — tied Stock (`97.5%`), above `T=2`'s `95.0%`
+  - `MMLU-Pro`: **`44/50` (`88.0%`, `3.20 s/sol`)** — `+2.0%` over Stock (`86.0%`), below `T=2`'s `94.0%`
+  - `BFCL`: **`44/50` (`88.0%`, `0.32 s/sol`)** — **`-12.0%` regression vs Stock `100.0%` / `T=2` `98.0%`** (matches upstream `Agentic19` finding that `v41-000060 T=3 + LoopCD` trades some multi-turn/tool accuracy for peak coding strength!)
+  - **4-Task Macro Mean:** `91.71%` (`536s` total) vs Stock `94.21%` (`904s`) vs `T=2` **`96.76%`** (`353s`)
+- **Speed Sweep (`1,024` tok, thinking on):** C1 Tetris **`324.3 tok/s`** (`130.1 ms` TTFT — fastest C1 of all 3!), C4 **`546.5 tok/s`**, C8 **`743.3 tok/s`**
+- **Prometheus DSpark K=7 Telemetry (`/metrics`, `529k` generated tokens, unmodified Stock `mtp.{0,1,2}`):**
+  - **Batch-1 `width=8` (`152,858` rounds, `478,493` emitted tokens):** **`3.130` tokens/round** (`2.130` accepted drafts/round), `11.80 ms`/round = `265.3 tok/s` sustained GPU throughput.
+  - **Per-depth acceptance (`168,888` rounds):** D1 **`77.07%`** (`130,158/168,888` — higher than `T=2`'s `76.54%`!), D2 **`54.00%`**, D3 **`36.48%`**, D4 **`23.87%`**, D5 **`16.17%`**, D6 **`17.59%`**, D7 **`12.23%`**.
+- **Production Regression Gate:** **PASS** — Tools `6/6`, Non-thinking `6/6` (`0` leaks), Tool safety **`0/26`** unsafe allows.
+- **Verdict:** **CLEAR SPECIALIZATION SPLIT** — **`v41-000060` (`T=3 + LoopCD ω=0.3`)** is the undisputed **hard-coding & algorithm champion** (`87.9%` `all33`, `84.6%` `R13`, `+4/-0` flips, `67.05 s/solved`, `324 tok/s` C1), whereas **`R5-A@300` (`T=2`)** is the **superior all-around & tool-calling daily driver** (`96.8%` macro, `100%` AIME, `94%` MMLU-Pro, `98%` BFCL, `870 tok/s` C8).
