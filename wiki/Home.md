@@ -8,6 +8,7 @@
 
 ## Navigation
 
+- **[Plain-English Overview](Plain-English-Overview.md)** — Complete start-to-finish layperson story: why we started, what looping means, what worked, honest stats, publication readiness, and how to push it further
 - **[Home](Home.md)** — Live status, master 4-way scorecard, budget tracker, and current decision gate *(this page)*
 - **[User Requests & Decisions](User-Requests-and-Decisions.md)** — Complete chronological log of every owner request, requirement, and approval boundary
 - **[Experiments](Experiments.md)** — Every training and evaluation run (Exp 0–6), exact configs, telemetry, artifacts, and per-run spend

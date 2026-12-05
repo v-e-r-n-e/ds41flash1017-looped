@@ -62,6 +62,10 @@ Exporting `R5-A@300` (`T=2`, 52 unrolled layers) via our external Hyperflare Ign
    - **Production safety & API parity:** **`6/6` tools, `6/6` non-thinking (`0` `<think>` leaks), `0/26` unsafe tool calls**.
 4. **Why HDD storage only affected cold boot/export (not serving):**
    - Isolating the `474 GB` exported core on spinning HDD (`/mnt/archive2`) made first export + cold boot I/O-bound (~40 min GPU weights + ~25 min Engram RAM load), whereas once loaded in VRAM/RAM, inference runs at full SM120 speed (`314–487 tok/s`) with zero disk I/O. Moving the finalized core to NVMe (`/mnt/models`) cuts cold boot to ~1 min.
+5. **Statistical Reliability & Honest Magnitude (`+3%` to `+6%` real lift):**
+   - **Zero-noise signal:** Deterministic next-token CE on `15,452` tokens dropped `1.0759 → 1.0262` (**`-0.050 nats` / `-4.9%` perplexity**).
+   - **Consistent direction (`4/4` hard-reasoning evals up):** LiveCodeBench `all33` rose in both Exp 4 (`+6.0%`) and Exp 6 (`+3.0%`), Hardest-13 hit `69.2%` (`+7.7%`) twice in a row across two engines, AIME 2025 hit `30/30` (`+6.7%`), and MMLU-Pro hit `47/50` (`+8.0%`). Pooled across all 3 native Flare hard-reasoning suites (`n = 113`), Looped solved **`103/113` (`91.2%`)** vs Stock **`96/113` (`85.0%`, `+6.2%`)**.
+   - **Caveats to control before public release:** Individual small suites (`n = 30–50`) carry `±4–7%` sampling noise, and Stock ran on Nov 25's `flare:release` vs Dec 4's `life-os/flare:f705086b`. Re-running Stock speed on `life-os/flare:f705086b` (2 min) + a large-`n` benchmark (`GPQA Diamond 198`, `MMLU-Pro 500`, or `LCB 104`, `$0` on `llm-hub`) will make publication claims bulletproof.
 
 ---
 
