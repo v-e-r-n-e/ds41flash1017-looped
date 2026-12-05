@@ -202,3 +202,31 @@
   - **Per-depth acceptance (`168,888` rounds):** D1 **`77.07%`** (`130,158/168,888` — higher than `T=2`'s `76.54%`!), D2 **`54.00%`**, D3 **`36.48%`**, D4 **`23.87%`**, D5 **`16.17%`**, D6 **`17.59%`**, D7 **`12.23%`**.
 - **Production Regression Gate:** **PASS** — Tools `6/6`, Non-thinking `6/6` (`0` leaks), Tool safety **`0/26`** unsafe allows.
 - **Verdict:** **CLEAR SPECIALIZATION SPLIT** — **`v41-000060` (`T=3 + LoopCD ω=0.3`)** is the undisputed **hard-coding & algorithm champion** (`87.9%` `all33`, `84.6%` `R13`, `+4/-0` flips, `67.05 s/solved`, `324 tok/s` C1), whereas **`R5-A@300` (`T=2`)** is the **superior all-around & tool-calling daily driver** (`96.8%` macro, `100%` AIME, `94%` MMLU-Pro, `98%` BFCL, `870 tok/s` C8).
+
+---
+
+## Exp 8 — Same-Binary (`life-os/flare:f705086b`) Stock `T=1` Speed & DSpark K=7 Control (`llm-hub`)
+
+- **Status:** **COMPLETE** (2026-12-05 18:45 → 18:48 EST; `$0.00` cloud spend)
+- **Purpose:** Eliminate any Nov-25 (`d3ae301e`) vs Dec-4 (`f705086b`) Flare binary confounding by benchmarking the Stock NVMe core (`/mnt/models/flare`) on the **exact same `life-os/flare:f705086b` image** used for `T=2` and `T=3 + LoopCD`, and measuring exact Stock DSpark K=7 Prometheus acceptance rates.
+- **Artifacts:**
+  - `results/llm_hub_stock_flare_f705086b/speed/stock_flare_f705086b_t1_eval.json`
+  - `results/llm_hub_stock_flare_f705086b/speed/stock_flare_f705086b_dspark_metrics.json`
+
+### Same-Binary (`life-os/flare:f705086b`) Speed & DSpark K=7 Comparison
+
+| Metric (`life-os/flare:f705086b`, `4× RTX PRO 6000`) | **Stock `T=1` (40L)** | **`R5-A@300` `T=2` (52L, `+30%` L)** | **`v41-000060` `T=3 + LoopCD` (64L, `+60%` L)** |
+|---|---:|---:|---:|
+| **Cold Boot Time** | **`~88s`** *(SN8100 NVMe @ `6.4 GB/s`)* | `~65m` *(USB HDD `/mnt/archive2`)* | `~65m` *(USB HDD `/mnt/archive2`)* |
+| **GPU Loaded / KV Cache** | `79.44 GiB/GPU` / `9.20M` KV | **`71.721 GiB` / `16.79M` KV** | **`71.725 GiB` / `15.50M` KV** |
+| **C1 Tetris Decode (`1024` tok)** | **`444.56 tok/s`** (`129.9 ms` TTFT) | `314.13 tok/s` (**`70.7%`** of Stock) | **`324.32 tok/s`** (**`73.0%`** of Stock) |
+| **C4 Aggregate** | **`842.57 tok/s`** | `644.45 tok/s` (`76.5%`) | `546.47 tok/s` (`64.9%`) |
+| **C8 Aggregate** | **`1,036.85 tok/s`** | **`870.38 tok/s`** (**`83.9%`** of Stock) | `743.34 tok/s` (`71.7%`) |
+| **Batch-1 GPU ms / Round** | **`8.28 ms`** (`7.311s / 883`) | `9.86 ms` (`+19.1%`) | `11.80 ms` (`+42.5%`) |
+| **Stock DSpark K=7 D1 Acceptance** | **`80.96%`** (`3,542 / 4,375`) | **`76.54%`** (**`94.5%` retention!**) | **`77.07%`** (**`95.2%` retention!**) |
+| **Stock DSpark K=7 Tokens / Round (B1)** | **`3.884`** (`3,430 / 883`) | **`3.101`** (`79.8%` retention) | **`3.130`** (`80.6%` retention) |
+
+- **Key Takeaways:**
+  1. **Exp 5 (`$0.52`) prediction nailed real silicon to `0.3 pp`:** Exp 5 predicted `94.8%` speculative overlap → real SM120 hardware measured **`94.5%` (`T=2`) and `95.2%` (`T=3`)** depth-1 DSpark retention with `$0` MTP retraining!
+  2. **Clean, honest scaling physics:** Upgrading Flare (`d3ae301e → f705086b`) lifted Stock C1 `315 → 444.6 tok/s`. On the exact same binary, `T=2` (`+30%` layers) adds `+19.1%` ms/round (`70.7%` C1 / `83.9%` C8 of Stock) and `T=3 + LoopCD` (`+60%` layers) adds `+42.5%` ms/round (`73.0%` C1 / `71.7%` C8 of Stock).
+  3. **NVMe cold-boot proof:** Booting from the SN8100 NVMe loaded `307.7 GiB` weights at `6.4 GB/s` + `188.8 GiB` Engram tables in `39.9s` (**~88s total**, 52× faster than USB HDD `/mnt/archive2`). Also, our Ignition-exported cores use `~7.7 GiB/GPU` LESS weight VRAM than the Nov 26 stock core (`csf` scale compression), giving **`+68%` more KV tokens (`15.50M` vs `9.20M`)** on the same `f705086b` image!

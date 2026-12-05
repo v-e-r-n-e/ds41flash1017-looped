@@ -2,7 +2,7 @@
 
 > **Living Knowledge Base** — Always kept up to date with every owner request, every experiment, every dollar spent, and every technical conclusion. You never need to scroll back up chat.
 >
-> **Last updated:** 2026-12-05 18:22 EST
+> **Last updated:** 2026-12-05 18:49 EST
 
 ---
 
@@ -45,9 +45,10 @@
 | **IFEval (`n=50`)** | **`97.5%`** (`2.58 s/sol`) | `95.0%` (`1.20 s/sol`) | **`97.5%`** (`1.51 s/sol`) |
 | **BFCL (`n=50`)** | **`50/50` (`100.0%`)** | `49/50` (`98.0%`) | `44/50` (`88.0%`, `-12.0%`!) |
 | **Standard 4-Task Macro Mean** | `94.21%` (`904s`) | **`96.76%` (`353s`, `2.56×`!)** | `91.71%` (`536s`, `1.69×`) |
-| **C1 / C4 / C8 Speed (`tok/s`, `1024` tok)** | `315.0` / `691.8` / `858.8` | `314.1` / `644.5` / **`870.4`** | **`324.3`** / `546.5` / `743.3` |
-| **Stock DSpark K=7 Telemetry (`/metrics`)** | Baseline | `76.54%` D1 · `3.101` tok/step | **`77.07%` D1 · `3.130` tok/step** *(frozen `L38–39`)* |
-| **GPU Weight VRAM / KV Tokens** | `~74 GiB` / `15.47M` KV | `71.721 GiB` / `16.79M` KV | **`71.725 GiB` (`+4 MiB`!) / `15.50M` KV (`+0` global KV!)** |
+| **C1 / C4 / C8 Speed (`tok/s`, `life-os/flare:f705086b`)** | **`444.6` / `842.6` / `1,036.9`** *(Nov 25 `d3ae301e`: `315.0` / `691.8` / `858.8`)* | `314.1` (`70.7%`) / `644.5` (`76.5%`) / **`870.4` (`83.9%`)** | **`324.3` (`73.0%`)** / `546.5` (`64.9%`) / `743.3` (`71.7%`) |
+| **Batch-1 GPU ms / Speculative Round** | **`8.28 ms`** | `9.86 ms` (`+19.1%`) | `11.80 ms` (`+42.5%`) |
+| **Stock DSpark K=7 Telemetry (`/metrics`)** | **`80.96%` D1 · `3.884` tok/step** | **`76.54%` D1 (`94.5%` ret.) · `3.101` tok/step** | **`77.07%` D1 (`95.2%` ret.!) · `3.130` tok/step** *(frozen `L38–39`)* |
+| **GPU Weight VRAM / KV Tokens (same `f705086b`)** | `79.44 GiB` / `9.20M` KV | **`71.721 GiB` / `16.79M` KV** | **`71.725 GiB` (`+4 MiB`!) / `15.50M` KV (`+68%` KV vs Stock!)** |
 | **Regression: Tools / Non-think / Safety** | `6/6` · `6/6 (0)` · `0/26` | `6/6` · `6/6 (0)` · `0/26` | **`6/6` · `6/6 (0 leaks)` · `0/26` unsafe** |
 
 ---
