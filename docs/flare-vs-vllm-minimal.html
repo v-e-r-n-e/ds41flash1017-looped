@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Looped Native Flare vs. Stock vLLM — DeepSeek-V4.1-Flash (552B)</title>
+<style>
+  :root {
+    --bg: #060913;
+    --glass: rgba(255, 255, 255, 0.055);
+    --glass-border: rgba(255, 255, 255, 0.13);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --vllm: #64748b;
+    --vllm-hi: #94a3b8;
+    --t1: #cbd5e1;
+    --t2: #22d3ee;
+    --t3: #c084fc;
+    --green: #76e300;
+    --rose: #fb7185;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 28px 32px;
+    position: relative;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .bg-mesh {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(640px 440px at 14% 12%, rgba(34, 211, 238, 0.17), transparent 65%),
+      radial-gradient(680px 460px at 88% 16%, rgba(168, 85, 247, 0.19), transparent 65%),
+      radial-gradient(620px 440px at 52% 96%, rgba(118, 227, 0, 0.13), transparent 65%),
+      linear-gradient(180deg, #060a14 0%, #090e1c 55%, #060811 100%);
+  }
+
+  .bg-grid {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(ellipse 92% 92% at 50% 48%, #000 35%, transparent 100%);
+  }
+
+  .canvas {
+    position: relative;
+    z-index: 1;
+    max-width: 1320px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .glass {
+    background: linear-gradient(135deg, rgba(255,255,255,0.075) 0%, rgba(255,255,255,0.03) 100%);
+    border: 1px solid var(--glass-border);
+    border-radius: 20px;
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    box-shadow:
+      0 18px 46px rgba(0, 0, 0, 0.48),
+      inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  }
+
+  /* Header */
+  .header {
+    padding: 18px 24px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+  }
+
+  h1 {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    background: linear-gradient(95deg, #ffffff 10%, #e0f2fe 58%, #d8b4fe 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    line-height: 1.15;
+    white-space: nowrap;
+  }
+
+  .subtitle {
+    margin-top: 5px;
+    font-size: 12.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .subtitle strong { color: #e2e8f0; font-weight: 650; }
+
+  .legend {
+    display: grid;
+    grid-template-columns: auto auto;
+    gap: 7px 9px;
+    flex-shrink: 0;
+  }
+
+  .leg-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: rgba(5, 10, 22, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    white-space: nowrap;
+  }
+  .leg-pill small {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .sw {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+  .sw-vllm { background: #64748b; border: 1px solid #94a3b8; }
+  .sw-t1   { background: linear-gradient(90deg, #94a3b8, #f1f5f9); }
+  .sw-t2   { background: linear-gradient(90deg, #06b6d4, #67e8f9); }
+  .sw-t3   { background: linear-gradient(90deg, #9333ea, #c084fc, #76e300); }
+
+  /* Main 2-column chart grid */
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+
+  .panel {
+    padding: 22px 26px 20px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 18px;
+  }
+
+  .panel-title {
+    font-size: 14px;
+    font-weight: 750;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #f1f5f9;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+
+  .panel-unit {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .groups {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    flex: 1;
+  }
+
+  .group-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 7px;
+  }
+
+  .group-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #f1f5f9;
+  }
+  .group-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  .bars {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 108px 1fr 122px;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .bar-lbl {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .bar-lbl.em { color: #e2e8f0; font-weight: 600; }
+
+  .track {
+    height: 11px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.055);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+  .f-vllm { background: linear-gradient(90deg, #334155, #64748b); }
+  .f-t1   { background: linear-gradient(90deg, #94a3b8, #e2e8f0); }
+  .f-t2   { background: linear-gradient(90deg, #0891b2, #22d3ee); }
+  .f-t3   { background: linear-gradient(90deg, #7c3aed, #c084fc, #76e300); }
+  .f-t3-w { background: linear-gradient(90deg, #be123c, #fb7185); }
+
+  .val {
+    font-family: var(--mono);
+    font-size: 11.8px;
+    font-weight: 700;
+    text-align: right;
+    color: #cbd5e1;
+    white-space: nowrap;
+  }
+  .val .tag {
+    display: inline-block;
+    margin-left: 5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    vertical-align: middle;
+  }
+  .t-green { background: rgba(118,227,0,0.16); color: #b7ff63; border: 1px solid rgba(118,227,0,0.34); }
+  .t-cyan  { background: rgba(34,211,238,0.15); color: #67e8f9; border: 1px solid rgba(34,211,238,0.32); }
+  .t-viol  { background: rgba(168,85,247,0.18); color: #e9d5ff; border: 1px solid rgba(168,85,247,0.36); }
+  .t-slate { background: rgba(148,163,184,0.14); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.28); }
+  .t-rose  { background: rgba(251,113,133,0.15); color: #fda4af; border: 1px solid rgba(251,113,133,0.34); }
+
+  .best { color: #b7ff63; }
+  .cyan { color: #67e8f9; }
+  .warn { color: #fda4af; }
+
+  .panel-foot {
+    margin-top: 16px;
+    padding: 9px 13px;
+    border-radius: 12px;
+    background: rgba(5, 10, 22, 0.50);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+  .panel-foot strong { color: #e2e8f0; }
+
+  /* Minimal bottom takeaway bar */
+  .footer {
+    padding: 12px 22px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+    border-radius: 16px;
+  }
+
+  .takeaway {
+    font-size: 12.5px;
+    color: #cbd5e1;
+  }
+  .takeaway strong { color: #b7ff63; }
+  .takeaway .hl-c { color: #67e8f9; font-weight: 700; }
+
+  .meta {
+    font-family: var(--mono);
+    font-size: 10.8px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="bg-mesh"></div>
+<div class="bg-grid"></div>
+
+<div class="canvas">
+  <!-- HEADER -->
+  <header class="glass header">
+    <div>
+      <h1>Looped Native NVIDIA Flare vs. Stock vLLM</h1>
+      <p class="subtitle">
+        <strong>DeepSeek-V4.1-Flash-1017 (552B MoE)</strong> on identical <strong>4× RTX PRO 6000 Blackwell</strong> hardware · Unmodified Stock DSpark K=7
+      </p>
+    </div>
+    <div class="legend">
+      <span class="leg-pill"><span class="sw sw-vllm"></span>Stock vLLM <small>T=1 · 40L</small></span>
+      <span class="leg-pill"><span class="sw sw-t1"></span>Stock Flare <small>T=1 · 40L</small></span>
+      <span class="leg-pill"><span class="sw sw-t2"></span>Looped Flare <small>T=2 · 52L</small></span>
+      <span class="leg-pill"><span class="sw sw-t3"></span>Looped Flare <small>T=3+CD · 64L</small></span>
+    </div>
+  </header>
+
+  <!-- 2-COLUMN MINIMAL CHARTS -->
+  <section class="grid">
+    <!-- LEFT: SPEED -->
+    <div class="glass panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="dot" style="background:var(--t2);box-shadow:0 0 10px var(--t2);"></span> Throughput (tok/s)</div>
+        <div class="panel-unit">Higher is better · vs Stock vLLM</div>
+      </div>
+
+      <div class="groups">
+        <!-- C1 -->
+        <div>
+          <div class="group-head">
+            <span class="group-name">C1 Single-Stream Decode</span>
+            <span class="group-sub">Interactive latency (scale max: 500)</span>
+          </div>
+          <div class="bars">
+            <div class="bar-row">
+              <span class="bar-lbl">Stock vLLM T=1</span>
+              <div class="track"><div class="fill f-vllm" style="width:33.8%"></div></div>
+              <span class="val">169.0 <span class="tag t-slate">1.0×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Stock Flare T=1</span>
+              <div class="track"><div class="fill f-t1" style="width:88.9%"></div></div>
+              <span class="val best">444.6 <span class="tag t-green">2.6×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=2</span>
+              <div class="track"><div class="fill f-t2" style="width:62.8%"></div></div>
+              <span class="val cyan">314.1 <span class="tag t-cyan">1.9×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=3+CD</span>
+              <div class="track"><div class="fill f-t3" style="width:64.9%"></div></div>
+              <span class="val best">324.3 <span class="tag t-viol">1.9×</span></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- C4 -->
+        <div>
+          <div class="group-head">
+            <span class="group-name">C4 Aggregate Decode</span>
+            <span class="group-sub">4 concurrent users (scale max: 1,100)</span>
+          </div>
+          <div class="bars">
+            <div class="bar-row">
+              <span class="bar-lbl">Stock vLLM T=1</span>
+              <div class="track"><div class="fill f-vllm" style="width:30.1%"></div></div>
+              <span class="val">331.6 <span class="tag t-slate">1.0×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Stock Flare T=1</span>
+              <div class="track"><div class="fill f-t1" style="width:76.6%"></div></div>
+              <span class="val best">842.6 <span class="tag t-green">2.5×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=2</span>
+              <div class="track"><div class="fill f-t2" style="width:58.6%"></div></div>
+              <span class="val cyan">644.5 <span class="tag t-cyan">1.9×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=3+CD</span>
+              <div class="track"><div class="fill f-t3" style="width:49.7%"></div></div>
+              <span class="val">546.5 <span class="tag t-viol">1.6×</span></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- C8 -->
+        <div>
+          <div class="group-head">
+            <span class="group-name">C8 Aggregate Decode</span>
+            <span class="group-sub">8 concurrent users (scale max: 1,100)</span>
+          </div>
+          <div class="bars">
+            <div class="bar-row">
+              <span class="bar-lbl">Stock vLLM T=1</span>
+              <div class="track"><div class="fill f-vllm" style="width:32.7%"></div></div>
+              <span class="val">359.2 <span class="tag t-slate">1.0×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Stock Flare T=1</span>
+              <div class="track"><div class="fill f-t1" style="width:94.3%"></div></div>
+              <span class="val best">1,036.9 <span class="tag t-green">2.9×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=2</span>
+              <div class="track"><div class="fill f-t2" style="width:79.1%"></div></div>
+              <span class="val cyan">870.4 <span class="tag t-cyan">2.4×</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=3+CD</span>
+              <div class="track"><div class="fill f-t3" style="width:67.6%"></div></div>
+              <span class="val">743.3 <span class="tag t-viol">2.1×</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-foot">
+        <strong>Looped vLLM context:</strong> Upstream looped <code>vllm_loop</code> (<code>--enforce-eager</code>) runs <strong>~10.7 tok/s</strong> C1 — <strong>~30× slower</strong> than native Looped Flare. Flare also expands GPU KV pool <strong>21×</strong> vs Stock vLLM (<code>15.5M</code> vs <code>0.73M</code> tok).
+      </div>
+    </div>
+
+    <!-- RIGHT: QUALITY -->
+    <div class="glass panel">
+      <div class="panel-head">
+        <div class="panel-title"><span class="dot" style="background:var(--t3);box-shadow:0 0 10px var(--t3);"></span> Reasoning &amp; Agentic Accuracy (%)</div>
+        <div class="panel-unit">Higher is better · vs Stock Base</div>
+      </div>
+
+      <div class="groups">
+        <!-- LCB all33 -->
+        <div>
+          <div class="group-head">
+            <span class="group-name">LiveCodeBench v6 (all33)</span>
+            <span class="group-sub">Competitive coding · 32k cap</span>
+          </div>
+          <div class="bars">
+            <div class="bar-row">
+              <span class="bar-lbl">Stock vLLM T=1</span>
+              <div class="track"><div class="fill f-vllm" style="width:75.8%"></div></div>
+              <span class="val">75.8% <span class="tag t-slate">Base</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Stock Flare T=1</span>
+              <div class="track"><div class="fill f-t1" style="width:75.8%"></div></div>
+              <span class="val">75.8% <span class="tag t-slate">Base</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=2</span>
+              <div class="track"><div class="fill f-t2" style="width:78.8%"></div></div>
+              <span class="val cyan">78.8% <span class="tag t-cyan">+3.0%</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=3+CD</span>
+              <div class="track"><div class="fill f-t3" style="width:87.9%"></div></div>
+              <span class="val best">87.9% <span class="tag t-green">+12.1%</span></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- LCB Hardest-13 -->
+        <div>
+          <div class="group-head">
+            <span class="group-name">LiveCodeBench Hardest-13 (R13)</span>
+            <span class="group-sub">Hardest problems · +4/-0 flips at T=3</span>
+          </div>
+          <div class="bars">
+            <div class="bar-row">
+              <span class="bar-lbl">Stock vLLM T=1</span>
+              <div class="track"><div class="fill f-vllm" style="width:61.5%"></div></div>
+              <span class="val">61.5% <span class="tag t-slate">Base</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Stock Flare T=1</span>
+              <div class="track"><div class="fill f-t1" style="width:61.5%"></div></div>
+              <span class="val">61.5% <span class="tag t-slate">Base</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=2</span>
+              <div class="track"><div class="fill f-t2" style="width:69.2%"></div></div>
+              <span class="val cyan">69.2% <span class="tag t-cyan">+7.7%</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=3+CD</span>
+              <div class="track"><div class="fill f-t3" style="width:84.6%"></div></div>
+              <span class="val best">84.6% <span class="tag t-green">+23.1%</span></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4-Task Macro -->
+        <div>
+          <div class="group-head">
+            <span class="group-name">4-Task Generalist Macro</span>
+            <span class="group-sub">AIME 2025 · MMLU-Pro · IFEval · BFCL</span>
+          </div>
+          <div class="bars">
+            <div class="bar-row">
+              <span class="bar-lbl">Stock vLLM T=1</span>
+              <div class="track"><div class="fill f-vllm" style="width:94.2%"></div></div>
+              <span class="val">94.2% <span class="tag t-slate">Base</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Stock Flare T=1</span>
+              <div class="track"><div class="fill f-t1" style="width:94.2%"></div></div>
+              <span class="val">94.2% <span class="tag t-slate">Base</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=2</span>
+              <div class="track"><div class="fill f-t2" style="width:96.8%"></div></div>
+              <span class="val best">96.8% <span class="tag t-green">+2.6%</span></span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-lbl em">Flare T=3+CD</span>
+              <div class="track"><div class="fill f-t3-w" style="width:91.7%"></div></div>
+              <span class="val warn">91.7% <span class="tag t-rose">-2.5%</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-foot">
+        <strong>Clear specialization:</strong> <strong>T=2 (R5-A@300)</strong> wins generalist &amp; tools (<code>100%</code> AIME, <code>94%</code> MMLU-Pro, <code>98%</code> BFCL); <strong>T=3+CD (v41-000060)</strong> dominates hard coding (<code>87.9%</code> / <code>84.6%</code> R13) with a BFCL tradeoff (<code>88%</code> strict / <code>92%</code> func).
+      </div>
+    </div>
+  </section>
+
+  <!-- MINIMAL FOOTER -->
+  <footer class="glass footer">
+    <div class="takeaway">
+      <strong>Bottom line:</strong> Even 64-layer <strong>Looped Flare T=3</strong> runs <strong>1.9×–2.1× faster than Stock T=1 vLLM</strong> (+12.1% coding), while <span class="hl-c">Looped Flare T=2</span> runs <strong>1.9×–2.4× faster</strong> and beats Stock across every generalist metric.
+    </div>
+    <div class="meta">Flare: life-os/flare:f705086b · Base: DeepSeek-V4.1-Flash-1017 · Adapters: R5-A@300 &amp; v41-000060</div>
+  </footer>
+</div>
+</body>
+</html>

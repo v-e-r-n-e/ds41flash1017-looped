@@ -2,13 +2,13 @@
 
 > **Living Knowledge Base** — Always kept up to date with every owner request, every experiment, every dollar spent, and every technical conclusion. You never need to scroll back up chat.
 >
-> **Last updated:** 2026-12-05 19:22 EST
+> **Last updated:** 2026-12-05 19:28 EST
 
 ---
 
 ## Navigation
 
-- **[Glassmorphic Explainer Diagram](../docs/looped-flare-explainer.png)** ([interactive HTML version](../docs/looped-flare-explainer.html)) — Publication-grade visual explainer of the 64-layer unrolled SM120 Flare execution graph (`T=1` Stock vs `T=2` `R5-A@300` vs `T=3` `v41-000060 + LoopCD-Hidden`), zero-copy pointer sharing, accuracy scorecard, and same-binary speed/DSpark telemetry
+- **[Glassmorphic Explainer Diagram](../docs/looped-flare-explainer.png)** ([interactive HTML](../docs/looped-flare-explainer.html)) & **[Minimal Flare vs. Stock vLLM Chart](../docs/flare-vs-vllm-minimal.png)** ([HTML](../docs/flare-vs-vllm-minimal.html)) — Publication-grade visual explainers of the 64-layer unrolled SM120 Flare execution graph and 4-way speed/accuracy comparison (`Stock vLLM` vs `Stock Flare` vs `Looped Flare T=2` vs `T=3+CD`)
 - **[Plain-English Overview](Plain-English-Overview.md)** — Complete start-to-finish layperson story: why we started, what looping means, what worked, honest stats, publication readiness, and how to push it further
 - **[Home](Home.md)** — Live status, master 3-way native Flare scorecard, budget tracker, and current decision gate *(this page)*
 - **[User Requests & Decisions](User-Requests-and-Decisions.md)** — Complete chronological log of every owner request, requirement, and approval boundary
