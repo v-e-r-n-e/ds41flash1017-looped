@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Native NVIDIA Flare Recurrent-Depth Looped DeepSeek-V4.1-Flash (SM120)</title>
+<style>
+  :root {
+    --bg: #050811;
+    --glass-bg: rgba(16, 24, 42, 0.56);
+    --glass-bg-hi: rgba(24, 36, 62, 0.64);
+    --glass-border: rgba(255, 255, 255, 0.12);
+    --glass-border-hi: rgba(255, 255, 255, 0.22);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --green: #76e300;
+    --cyan: #22d3ee;
+    --violet: #a855f7;
+    --amber: #f59e0b;
+    --rose: #fb7185;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    overflow-x: hidden;
+    position: relative;
+    padding: 28px 34px 32px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Ambient glowing orbs behind frosted glass */
+  .bg-mesh {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(640px 420px at 14% 12%, rgba(34, 211, 238, 0.20), transparent 70%),
+      radial-gradient(680px 460px at 86% 16%, rgba(168, 85, 247, 0.22), transparent 70%),
+      radial-gradient(580px 420px at 52% 52%, rgba(118, 227, 0, 0.13), transparent 72%),
+      radial-gradient(640px 460px at 20% 88%, rgba(168, 85, 247, 0.16), transparent 70%),
+      radial-gradient(620px 420px at 84% 86%, rgba(34, 211, 238, 0.17), transparent 70%),
+      linear-gradient(180deg, #060a16 0%, #050811 100%);
+  }
+
+  .bg-grid {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px);
+    background-size: 40px 40px;
+    mask-image: radial-gradient(ellipse 90% 90% at 50% 45%, #000 35%, transparent 100%);
+  }
+
+  .canvas {
+    position: relative;
+    z-index: 1;
+    max-width: 1460px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .glass {
+    background: var(--glass-bg);
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+    border: 1px solid var(--glass-border);
+    border-radius: 20px;
+    box-shadow:
+      0 20px 50px rgba(0, 0, 0, 0.45),
+      inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  /* Header */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 20px 26px;
+  }
+
+  .badge-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.14);
+    background: rgba(255,255,255,0.06);
+    color: #e2e8f0;
+  }
+  .pill.green { border-color: rgba(118,227,0,0.45); background: rgba(118,227,0,0.12); color: #b7ff63; }
+  .pill.cyan  { border-color: rgba(34,211,238,0.45); background: rgba(34,211,238,0.12); color: #67e8f9; }
+  .pill.violet{ border-color: rgba(168,85,247,0.45); background: rgba(168,85,247,0.14); color: #d8b4fe; }
+
+  h1 {
+    font-size: 27px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    background: linear-gradient(95deg, #ffffff 0%, #bae6fd 52%, #e9d5ff 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .subtitle {
+    margin-top: 6px;
+    font-size: 13.5px;
+    color: var(--muted);
+    max-width: 820px;
+    line-height: 1.45;
+  }
+
+  /* Interactive Mode Switcher */
+  .mode-switch {
+    display: flex;
+    gap: 6px;
+    padding: 5px;
+    border-radius: 14px;
+    background: rgba(5, 10, 22, 0.65);
+    border: 1px solid rgba(255,255,255,0.12);
+    flex-shrink: 0;
+  }
+
+  .mode-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 8px 13px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-align: left;
+    line-height: 1.25;
+  }
+  .mode-btn span { display: block; font-family: var(--mono); font-size: 10.5px; font-weight: 500; opacity: 0.78; }
+  .mode-btn:hover { color: #fff; background: rgba(255,255,255,0.06); }
+  .mode-btn.active[data-mode="t1"] { background: rgba(148,163,184,0.18); border-color: rgba(148,163,184,0.45); color: #fff; }
+  .mode-btn.active[data-mode="t2"] { background: rgba(34,211,238,0.18); border-color: rgba(34,211,238,0.5); color: #cffafe; }
+  .mode-btn.active[data-mode="t3"] { background: rgba(168,85,247,0.22); border-color: rgba(168,85,247,0.6); color: #f3e8ff; }
+
+  /* 4 KPI Glass Cards */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+  }
+
+  .kpi {
+    padding: 16px 20px;
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi::after {
+    content: "";
+    position: absolute;
+    top: 0; left: 18px; right: 18px; height: 2px;
+    border-radius: 2px;
+    opacity: 0.85;
+  }
+  .kpi.k-violet::after { background: linear-gradient(90deg, transparent, var(--violet), transparent); }
+  .kpi.k-cyan::after   { background: linear-gradient(90deg, transparent, var(--cyan), transparent); }
+  .kpi.k-green::after  { background: linear-gradient(90deg, transparent, var(--green), transparent); }
+  .kpi.k-amber::after  { background: linear-gradient(90deg, transparent, var(--amber), transparent); }
+
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .kpi-val {
+    margin-top: 6px;
+    font-family: var(--mono);
+    font-size: 29px;
+    font-weight: 750;
+    letter-spacing: -0.03em;
+    color: #fff;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .kpi-delta {
+    font-size: 12px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+  .delta-up   { background: rgba(118,227,0,0.16); color: #b7ff63; border: 1px solid rgba(118,227,0,0.35); }
+  .delta-cyan { background: rgba(34,211,238,0.14); color: #67e8f9; border: 1px solid rgba(34,211,238,0.35); }
+  .delta-viol { background: rgba(168,85,247,0.16); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.38); }
+  .kpi-sub {
+    margin-top: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+
+  /* Architecture Diagram Card */
+  .arch-card {
+    padding: 18px 22px 16px;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 12px;
+  }
+  .section-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: #e2e8f0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .section-note {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .arch-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  .dimmed { opacity: 0.24; transition: opacity 0.25s ease; }
+  .lit    { opacity: 1.0;  transition: opacity 0.25s ease; }
+
+  /* Bottom 2-column grid */
+  .bottom-grid {
+    display: grid;
+    grid-template-columns: 1.08fr 0.92fr;
+    gap: 16px;
+  }
+
+  .panel {
+    padding: 18px 22px;
+  }
+
+  /* Grouped Benchmark Bars */
+  .legend {
+    display: flex;
+    gap: 12px;
+    font-size: 11.5px;
+    color: var(--muted);
+    align-items: center;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .legend-item { display: flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; }
+
+  .bench-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    margin-top: 10px;
+  }
+
+  .bench-row {
+    display: grid;
+    grid-template-columns: 146px 1fr;
+    align-items: center;
+    gap: 12px;
+  }
+  .bench-name {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: #e2e8f0;
+    line-height: 1.2;
+  }
+  .bench-name small {
+    display: block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--dim);
+    margin-top: 2px;
+  }
+
+  .bars-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .bar-line {
+    display: grid;
+    grid-template-columns: 1fr 54px;
+    align-items: center;
+    gap: 8px;
+  }
+  .bar-track {
+    height: 9px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.06);
+    overflow: hidden;
+    position: relative;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+  .fill-t1 { background: linear-gradient(90deg, #475569, #94a3b8); }
+  .fill-t2 { background: linear-gradient(90deg, #0891b2, #22d3ee); }
+  .fill-t3 { background: linear-gradient(90deg, #7c3aed, #c084fc, #76e300); }
+  .fill-t3-warn { background: linear-gradient(90deg, #be123c, #fb7185); }
+
+  .bar-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 650;
+    text-align: right;
+    color: #cbd5e1;
+  }
+  .bar-num.best { color: #b7ff63; }
+  .bar-num.warn { color: #fda4af; }
+
+  /* Speed & Speculative Table */
+  table.glass-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    margin-top: 8px;
+  }
+  table.glass-table th {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    text-align: right;
+    padding: 7px 8px;
+    border-bottom: 1px solid rgba(255,255,255,0.10);
+  }
+  table.glass-table th:first-child { text-align: left; }
+  table.glass-table td {
+    padding: 7.5px 8px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    font-family: var(--mono);
+    font-size: 11.8px;
+    text-align: right;
+    color: #e2e8f0;
+  }
+  table.glass-table td:first-child {
+    font-family: var(--sans);
+    font-weight: 600;
+    text-align: left;
+    color: #cbd5e1;
+  }
+  .hi-green  { color: #b7ff63 !important; font-weight: 700; }
+  .hi-cyan   { color: #67e8f9 !important; font-weight: 700; }
+  .hi-violet { color: #e9d5ff !important; font-weight: 700; }
+
+  /* Insights callout boxes inside right panel */
+  .callout-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .callout {
+    padding: 11px 13px;
+    border-radius: 13px;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.10);
+  }
+  .callout.c-t3 { border-color: rgba(168,85,247,0.38); background: rgba(168,85,247,0.09); }
+  .callout.c-t2 { border-color: rgba(34,211,238,0.38); background: rgba(34,211,238,0.08); }
+  .callout-title {
+    font-size: 11.5px;
+    font-weight: 750;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .callout p {
+    font-size: 11.2px;
+    color: #cbd5e1;
+    line-height: 1.4;
+  }
+
+  /* Footer */
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 24px;
+    padding: 10px 18px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+    border-radius: 14px;
+  }
+  .footer strong { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="bg-mesh"></div>
+<div class="bg-grid"></div>
+
+<div class="canvas">
+  <!-- HEADER -->
+  <header class="glass header">
+    <div>
+      <div class="badge-row">
+        <span class="pill green">NATIVE NVIDIA FLARE · SM120 BLACKWELL</span>
+        <span class="pill cyan">ZERO HELIOS RUST FORKS · 197 CUDA GRAPHS</span>
+        <span class="pill violet">DEEPSEEK-V4.1-FLASH 552B MoE · 4× RTX PRO 6000</span>
+      </div>
+      <h1>Recurrent-Depth Looped 552B MoE on Native NVIDIA Flare</h1>
+      <p class="subtitle">
+        Unrolling layers <strong style="color:#fff">L24–L35</strong> into static 52-layer (<code style="font-family:var(--mono);color:#67e8f9">T=2</code>) &amp; 64-layer (<code style="font-family:var(--mono);color:#d8b4fe">T=3 + LoopCD</code>) SM120 CUDA graphs with on-GPU MXFP8 LoRA folding, 100% pointer-shared 384 MXFP4 experts, zero global KV blowup, and unmodified Stock <strong style="color:#b7ff63">DSpark K=7</strong>.
+      </p>
+    </div>
+
+    <div class="mode-switch" id="modeSwitch" aria-label="Loop Depth Mode">
+      <button class="mode-btn" data-mode="t1">Stock T=1<span>40 Layers · Base</span></button>
+      <button class="mode-btn" data-mode="t2">R5-A@300 T=2<span>52L · Best Generalist</span></button>
+      <button class="mode-btn active" data-mode="t3">v41-000060 T=3<span>64L + LoopCD · Coding</span></button>
+    </div>
+  </header>
+
+  <!-- 4 HERO KPI CARDS -->
+  <section class="kpis">
+    <div class="glass kpi k-violet">
+      <div class="kpi-label">LiveCodeBench v6 (all33 / R13)</div>
+      <div class="kpi-val" id="kpiLcb">87.9% <span class="kpi-delta delta-up">+12.1%</span></div>
+      <div class="kpi-sub" id="kpiLcbSub"><strong>29/33</strong> (+4/-0 flips) · Hardest-13: <strong>84.6% (+23.1%)</strong> · 2 truncs (vs 7)</div>
+    </div>
+
+    <div class="glass kpi k-cyan">
+      <div class="kpi-label">C1 Speed &amp; Time / Solved</div>
+      <div class="kpi-val" id="kpiSpeed">324.3 <span class="kpi-delta delta-cyan">tok/s</span></div>
+      <div class="kpi-sub" id="kpiSpeedSub"><strong>67.1 s/solved</strong> (1.60× faster vs Nov-25 Stock) · 73.0% of f705086b T=1</div>
+    </div>
+
+    <div class="glass kpi k-green">
+      <div class="kpi-label">Stock DSpark K=7 Retention</div>
+      <div class="kpi-val" id="kpiDspark">95.2% <span class="kpi-delta delta-up">$0 MTP</span></div>
+      <div class="kpi-sub" id="kpiDsparkSub"><strong>77.07% D1</strong> (vs 80.96% Stock) · <strong>3.13 tok/step</strong> · Frozen L38–39 tap</div>
+    </div>
+
+    <div class="glass kpi k-amber">
+      <div class="kpi-label">Extra VRAM &amp; Global KV Cost</div>
+      <div class="kpi-val" id="kpiVram">+4 MiB <span class="kpi-delta delta-viol">+0 GB KV</span></div>
+      <div class="kpi-sub" id="kpiVramSub"><strong>71.725 GiB/GPU</strong> · <strong>15.50M KV tokens</strong> · 384 MXFP4 experts pointer-shared</div>
+    </div>
+  </section>
+
+  <!-- ARCHITECTURE DIAGRAM -->
+  <section class="glass arch-card">
+    <div class="section-head">
+      <div class="section-title"><span class="dot" style="background:var(--cyan);box-shadow:0 0 10px var(--cyan);"></span> Unrolled 64-Layer Native SM120 Flare Execution Graph</div>
+      <div class="section-note" id="archNote">Path: L0–23 → Pass 0 → entry.p1 → Pass 1 → entry.p2 → Pass 2 → LoopCD(ω=0.3) → Coda L36–39 → Stock DSpark K=7</div>
+    </div>
+
+    <svg class="arch-svg" viewBox="0 0 1410 338" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="gPrelude" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="rgba(56,189,248,0.22)" />
+          <stop offset="100%" stop-color="rgba(30,41,59,0.55)" />
+        </linearGradient>
+        <linearGradient id="gPass0" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="rgba(148,163,184,0.22)" />
+          <stop offset="100%" stop-color="rgba(30,41,59,0.55)" />
+        </linearGradient>
+        <linearGradient id="gPass1" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="rgba(34,211,238,0.26)" />
+          <stop offset="100%" stop-color="rgba(15,23,42,0.68)" />
+        </linearGradient>
+        <linearGradient id="gPass2" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="rgba(168,85,247,0.30)" />
+          <stop offset="100%" stop-color="rgba(15,23,42,0.68)" />
+        </linearGradient>
+        <linearGradient id="gCoda" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="rgba(118,227,0,0.22)" />
+          <stop offset="100%" stop-color="rgba(15,23,42,0.68)" />
+        </linearGradient>
+        <linearGradient id="gGate" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="rgba(245,158,11,0.30)" />
+          <stop offset="100%" stop-color="rgba(245,158,11,0.10)" />
+        </linearGradient>
+        <linearGradient id="gCD" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="rgba(236,72,153,0.32)" />
+          <stop offset="100%" stop-color="rgba(168,85,247,0.14)" />
+        </linearGradient>
+        <filter id="glowCyan" x="-20%" y="-20%" width="140%" height="140%">
+          <feGaussianBlur stdDeviation="3" result="blur" />
+          <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+        <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee" />
+        </marker>
+        <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+        </marker>
+        <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+        </marker>
+        <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#76e300" />
+        </marker>
+      </defs>
+
+      <!-- TOP ANCHOR SKIP ARC (L23 -> entry.p1 & entry.p2) -->
+      <g id="svgAnchorArcs" class="lit">
+        <path d="M 190 72 C 190 22, 488 22, 488 68" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrAmber)" opacity="0.88" />
+        <path id="svgAnchorP2" d="M 190 72 C 190 12, 774 12, 774 68" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrAmber)" opacity="0.82" />
+        <rect x="355" y="9" width="275" height="22" rx="11" fill="rgba(245,158,11,0.14)" stroke="rgba(245,158,11,0.45)" />
+        <text x="492" y="24" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="600">Frozen Anchor (h₂₃, pre₂₃) → WorkspaceEntry</text>
+      </g>
+
+      <!-- 1. FROZEN PRELUDE L0-L23 -->
+      <g id="nodePrelude">
+        <rect x="14" y="72" width="194" height="156" rx="16" fill="url(#gPrelude)" stroke="rgba(56,189,248,0.48)" stroke-width="1.2" />
+        <text x="30" y="97" fill="#7dd3fc" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700">FROZEN PRELUDE</text>
+        <text x="30" y="120" fill="#ffffff" font-size="18" font-weight="750">Layers 0 – 23</text>
+        <text x="30" y="141" fill="#cbd5e1" font-size="11.5">Runs once per token</text>
+        <rect x="28" y="154" width="166" height="28" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(56,189,248,0.30)" />
+        <text x="111" y="172" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, SF Mono, monospace" font-size="10">Global MLA KV: L2,8,14,20</text>
+        <rect x="28" y="189" width="166" height="26" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(255,255,255,0.12)" />
+        <text x="111" y="206" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SF Mono, monospace" font-size="10">188.8 GiB Engram (RAM)</text>
+      </g>
+
+      <!-- arrow 1 -> 2 -->
+      <line x1="208" y1="150" x2="236" y2="150" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrCyan)" />
+
+      <!-- 2. PASS 0: L24-L35 (STOCK BASE) -->
+      <g id="nodePass0">
+        <rect x="242" y="72" width="190" height="156" rx="16" fill="url(#gPass0)" stroke="rgba(148,163,184,0.48)" stroke-width="1.2" />
+        <text x="258" y="97" fill="#cbd5e1" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700">PASS 0 · STOCK BASE</text>
+        <text x="258" y="120" fill="#ffffff" font-size="18" font-weight="750">Layers 24 – 35</text>
+        <text x="258" y="141" fill="#cbd5e1" font-size="11.5">100% untouched weights</text>
+        <rect x="256" y="154" width="162" height="28" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(148,163,184,0.35)" />
+        <text x="337" y="172" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SF Mono, monospace" font-size="9.8">384 MXFP4 Experts (Owner)</text>
+        <rect x="256" y="189" width="162" height="26" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(255,255,255,0.12)" />
+        <text x="337" y="206" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SF Mono, monospace" font-size="10">SWA Ring #0 (128 tok)</text>
+      </g>
+
+      <!-- arrow 2 -> gate p1 -->
+      <line id="arrP0P1" x1="432" y1="150" x2="454" y2="150" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrAmber)" />
+
+      <!-- GATE entry.p1 -->
+      <g id="nodeGateP1" class="lit">
+        <rect x="460" y="76" width="56" height="148" rx="12" fill="url(#gGate)" stroke="rgba(251,191,36,0.60)" stroke-width="1.2" />
+        <text x="488" y="138" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700" transform="rotate(-90 488 150)">entry.p1 GATE</text>
+      </g>
+
+      <!-- arrow gate p1 -> Pass 1 -->
+      <line id="arrG1P1" x1="516" y1="150" x2="538" y2="150" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrCyan)" />
+
+      <!-- 3. PASS 1: L36-L47 (T=2 CORE) -->
+      <g id="nodePass1" class="lit">
+        <rect x="544" y="72" width="184" height="156" rx="16" fill="url(#gPass1)" stroke="rgba(34,211,238,0.62)" stroke-width="1.4" />
+        <text x="560" y="97" fill="#67e8f9" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700">PASS 1 · VIRTUAL 36–47</text>
+        <text x="560" y="120" fill="#ffffff" font-size="18" font-weight="750">Core L24–35 (T=2)</text>
+        <text x="560" y="141" fill="#cffafe" font-size="11.5">Folded MXFP8 LoRA (+660M)</text>
+        <rect x="556" y="154" width="160" height="28" rx="8" fill="rgba(5,10,22,0.58)" stroke="rgba(118,227,0,0.45)" />
+        <text x="636" y="172" text-anchor="middle" fill="#b7ff63" font-family="ui-monospace, SF Mono, monospace" font-size="9.6">Ptr-Shared Experts (+0 GB)</text>
+        <rect x="556" y="189" width="160" height="26" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(34,211,238,0.35)" />
+        <text x="636" y="206" text-anchor="middle" fill="#67e8f9" font-family="ui-monospace, SF Mono, monospace" font-size="9.8">SWA Ring #1 (+25.9 MiB)</text>
+      </g>
+
+      <!-- arrow Pass 1 -> gate p2 -->
+      <line id="arrP1G2" x1="728" y1="150" x2="742" y2="150" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrAmber)" />
+
+      <!-- GATE entry.p2 -->
+      <g id="nodeGateP2" class="lit">
+        <rect x="748" y="76" width="52" height="148" rx="12" fill="url(#gGate)" stroke="rgba(251,191,36,0.60)" stroke-width="1.2" />
+        <text x="774" y="138" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700" transform="rotate(-90 774 150)">entry.p2 GATE</text>
+      </g>
+
+      <!-- arrow gate p2 -> Pass 2 -->
+      <line id="arrG2P2" x1="800" y1="150" x2="816" y2="150" stroke="#c084fc" stroke-width="2" marker-end="url(#arrViolet)" />
+
+      <!-- 4. PASS 2: L48-L59 (T=3 CORE) -->
+      <g id="nodePass2" class="lit">
+        <rect x="822" y="72" width="184" height="156" rx="16" fill="url(#gPass2)" stroke="rgba(168,85,247,0.72)" stroke-width="1.5" />
+        <text x="838" y="97" fill="#d8b4fe" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700">PASS 2 · VIRTUAL 48–59</text>
+        <text x="838" y="120" fill="#ffffff" font-size="18" font-weight="750">Core L24–35 (T=3)</text>
+        <text x="838" y="141" fill="#f3e8ff" font-size="11.5">Ptr-shares Pass 1 MXFP8!</text>
+        <rect x="834" y="154" width="160" height="28" rx="8" fill="rgba(5,10,22,0.58)" stroke="rgba(118,227,0,0.50)" />
+        <text x="914" y="172" text-anchor="middle" fill="#b7ff63" font-family="ui-monospace, SF Mono, monospace" font-size="9.6">+0 GB Weights (+4 MiB)</text>
+        <rect x="834" y="189" width="160" height="26" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(168,85,247,0.45)" />
+        <text x="914" y="206" text-anchor="middle" fill="#d8b4fe" font-family="ui-monospace, SF Mono, monospace" font-size="9.8">SWA Ring #2 (+25.9 MiB)</text>
+      </g>
+
+      <!-- arrow Pass 2 -> LoopCD -->
+      <line id="arrP2CD" x1="1006" y1="150" x2="1020" y2="150" stroke="#c084fc" stroke-width="2" marker-end="url(#arrViolet)" />
+
+      <!-- LOOPCD-HIDDEN -->
+      <g id="nodeLoopCD" class="lit">
+        <rect x="1026" y="76" width="60" height="148" rx="12" fill="url(#gCD)" stroke="rgba(236,72,153,0.62)" stroke-width="1.2" />
+        <text x="1056" y="138" text-anchor="middle" fill="#fbcfe8" font-family="ui-monospace, SF Mono, monospace" font-size="10.5" font-weight="700" transform="rotate(-90 1056 150)">LoopCD ω=0.3</text>
+      </g>
+
+      <!-- arrow LoopCD -> Coda -->
+      <line x1="1086" y1="150" x2="1104" y2="150" stroke="#76e300" stroke-width="2" marker-end="url(#arrGreen)" />
+
+      <!-- 5. CODA L36-L39 + STOCK DSPARK K=7 -->
+      <g id="nodeCoda">
+        <rect x="1110" y="72" width="284" height="156" rx="16" fill="url(#gCoda)" stroke="rgba(118,227,0,0.62)" stroke-width="1.4" />
+        <text x="1126" y="97" fill="#b7ff63" font-family="ui-monospace, SF Mono, monospace" font-size="11" font-weight="700">CODA (60–63) + STOCK DSPARK K=7</text>
+        <text x="1126" y="120" fill="#ffffff" font-size="17.5" font-weight="750">L36–37 LoRA · L38–39 Frozen</text>
+        <text x="1126" y="141" fill="#d9f99d" font-size="11.5">Frozen L38–39 keeps Stock MTP aligned!</text>
+        <rect x="1124" y="154" width="256" height="28" rx="8" fill="rgba(5,10,22,0.58)" stroke="rgba(118,227,0,0.45)" />
+        <text x="1252" y="172" text-anchor="middle" fill="#b7ff63" font-family="ui-monospace, SF Mono, monospace" font-size="10.1" font-weight="700">Tap [L37,L38,L39] → mtp.{0,1,2} (77.1% D1)</text>
+        <rect x="1124" y="189" width="256" height="26" rx="8" fill="rgba(5,10,22,0.55)" stroke="rgba(34,211,238,0.35)" />
+        <text x="1252" y="206" text-anchor="middle" fill="#67e8f9" font-family="ui-monospace, SF Mono, monospace" font-size="10.1">Unmodified flare binary · 3.13 tok/step</text>
+      </g>
+
+      <!-- BOTTOM POINTER-SHARING, ZERO-KV & LOOPCD RAIL -->
+      <g id="svgShareRail">
+        <!-- Dashed pointer-sharing bracket cleanly ABOVE the pill -->
+        <path d="M 337 228 L 337 250 L 914 250 L 914 233" fill="none" stroke="#76e300" stroke-width="1.8" stroke-dasharray="4 4" marker-end="url(#arrGreen)" opacity="0.88" />
+        <line x1="636" y1="250" x2="636" y2="233" stroke="#76e300" stroke-width="1.8" stroke-dasharray="4 4" marker-end="url(#arrGreen)" opacity="0.88" />
+
+        <!-- Subtle drop from Prelude -> Global KV pill -->
+        <line x1="111" y1="228" x2="111" y2="262" stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="3 3" opacity="0.65" />
+
+        <!-- Subtle drop from LoopCD -> FP32 formula pill -->
+        <line x1="1056" y1="228" x2="1056" y2="300" stroke="#ec4899" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.72" />
+
+        <!-- Row 1 Left: Zero Global KV Blowup pill -->
+        <rect x="14" y="262" width="332" height="27" rx="13.5" fill="rgba(8,18,34,0.82)" stroke="rgba(56,189,248,0.45)" />
+        <text x="180" y="279.5" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, SF Mono, monospace" font-size="10.4" font-weight="600">Zero KV Blowup · Global MLA Only in L2,8,14,20</text>
+
+        <!-- Row 1 Center: Zero-Copy Pointer Sharing pill -->
+        <rect x="364" y="262" width="564" height="27" rx="13.5" fill="rgba(10,22,18,0.85)" stroke="rgba(118,227,0,0.48)" />
+        <text x="646" y="279.5" text-anchor="middle" fill="#d9f99d" font-family="ui-monospace, SF Mono, monospace" font-size="10.4" font-weight="700">Zero-Copy Pointer Sharing: 384 MXFP4 Experts + Pass-1 MXFP8 (+4 MiB for T=3)</text>
+
+        <!-- Row 1 Right: Static Graph / KV Summary pill -->
+        <rect x="1110" y="262" width="284" height="27" rx="13.5" fill="rgba(16,14,32,0.82)" stroke="rgba(168,85,247,0.42)" />
+        <text x="1252" y="279.5" text-anchor="middle" fill="#e9d5ff" font-family="ui-monospace, SF Mono, monospace" font-size="10.4" font-weight="600">197 Static SM120 Graphs · 15.50M KV Tok</text>
+
+        <!-- Row 2 Right: LoopCD FP32 exact formula pill (zero clipping!) -->
+        <rect x="780" y="300" width="614" height="27" rx="13.5" fill="rgba(32,12,28,0.85)" stroke="rgba(236,72,153,0.42)" />
+        <text x="1087" y="317.5" text-anchor="middle" fill="#fbcfe8" font-family="ui-monospace, SF Mono, monospace" font-size="10.4">LoopCD-Hidden (FP32): pushed = h₃ + 0.3·(h₃ − h₂); out = pushed · (rms(h₃) / rms(pushed))</text>
+      </g>
+    </svg>
+  </section>
+
+  <!-- BOTTOM 2-COLUMN COMPARISON -->
+  <section class="bottom-grid">
+    <!-- LEFT: BENCHMARKS -->
+    <div class="glass panel">
+      <div class="section-head">
+        <div class="section-title"><span class="dot" style="background:var(--violet);box-shadow:0 0 10px var(--violet);"></span> Native Flare Accuracy Scorecard (4× RTX PRO 6000)</div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:#94a3b8;"></span>Stock T=1</span>
+          <span class="legend-item"><span class="swatch" style="background:#22d3ee;"></span>R5-A T=2</span>
+          <span class="legend-item"><span class="swatch" style="background:#c084fc;"></span>v41 T=3+CD</span>
+        </div>
+      </div>
+
+      <div class="bench-list">
+        <div class="bench-row">
+          <div class="bench-name">LiveCodeBench all33<small>C=1 · 32k cap · +4/-0 flips</small></div>
+          <div class="bars-stack">
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t1" style="width:75.8%"></div></div><div class="bar-num">75.8%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t2" style="width:78.8%"></div></div><div class="bar-num">78.8%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t3" style="width:87.9%"></div></div><div class="bar-num best">87.9%</div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">LCB Hardest-13 (R13)<small>1.94× faster s/solved</small></div>
+          <div class="bars-stack">
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t1" style="width:61.5%"></div></div><div class="bar-num">61.5%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t2" style="width:69.2%"></div></div><div class="bar-num">69.2%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t3" style="width:84.6%"></div></div><div class="bar-num best">84.6%</div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">AIME 2025<small>n=30 competition math</small></div>
+          <div class="bars-stack">
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t1" style="width:93.3%"></div></div><div class="bar-num">93.3%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t2" style="width:100%"></div></div><div class="bar-num best">100.0%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t3" style="width:93.3%"></div></div><div class="bar-num">93.3%</div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">MMLU-Pro<small>n=50 hard STEM</small></div>
+          <div class="bars-stack">
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t1" style="width:86.0%"></div></div><div class="bar-num">86.0%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t2" style="width:94.0%"></div></div><div class="bar-num best">94.0%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t3" style="width:88.0%"></div></div><div class="bar-num">88.0%</div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">IFEval<small>n=50 strict format</small></div>
+          <div class="bars-stack">
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t1" style="width:97.5%"></div></div><div class="bar-num best">97.5%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t2" style="width:95.0%"></div></div><div class="bar-num">95.0%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t3" style="width:97.5%"></div></div><div class="bar-num best">97.5%</div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">BFCL Tool Calling<small>n=50 · T=3=92% func.</small></div>
+          <div class="bars-stack">
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t1" style="width:100%"></div></div><div class="bar-num best">100.0%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t2" style="width:98.0%"></div></div><div class="bar-num">98.0%</div></div>
+            <div class="bar-line"><div class="bar-track"><div class="bar-fill fill-t3-warn" style="width:88.0%"></div></div><div class="bar-num warn">88.0%</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: SAME-BINARY SPEED + DSPARK + SPECIALIZATION GUIDE -->
+    <div class="glass panel">
+      <div class="section-head">
+        <div class="section-title"><span class="dot" style="background:var(--green);box-shadow:0 0 10px var(--green);"></span> Same-Binary Speed &amp; Stock DSpark K=7</div>
+        <div class="section-note">life-os/flare:f705086b</div>
+      </div>
+
+      <table class="glass-table">
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th>Stock T=1</th>
+            <th>R5-A T=2</th>
+            <th>v41 T=3+CD</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>C1 Single-Stream Decode</td>
+            <td>444.6 tok/s</td>
+            <td class="hi-cyan">314.1 (70.7%)</td>
+            <td class="hi-green">324.3 (73.0%)</td>
+          </tr>
+          <tr>
+            <td>C8 Aggregate</td>
+            <td>1,036.9 tok/s</td>
+            <td class="hi-cyan">870.4 (83.9%)</td>
+            <td>743.3 (71.7%)</td>
+          </tr>
+          <tr>
+            <td>Batch-1 GPU ms / Round</td>
+            <td>8.28 ms</td>
+            <td>9.86 ms (+19%)</td>
+            <td>11.80 ms (+42%)</td>
+          </tr>
+          <tr>
+            <td>DSpark K=7 Depth-1 Acc</td>
+            <td>80.96%</td>
+            <td class="hi-cyan">76.54% (94.5%)</td>
+            <td class="hi-green">77.07% (95.2%)</td>
+          </tr>
+          <tr>
+            <td>Emitted Tokens / Step</td>
+            <td>3.884</td>
+            <td>3.101 (79.8%)</td>
+            <td class="hi-violet">3.130 (80.6%)</td>
+          </tr>
+          <tr>
+            <td>LCB Wall / Solved</td>
+            <td>107.51 s*</td>
+            <td class="hi-cyan">70.17 s (1.53×)</td>
+            <td class="hi-green">67.05 s (1.60×)</td>
+          </tr>
+          <tr>
+            <td>Safety &amp; Non-Think Leaks</td>
+            <td>0/26 · 0</td>
+            <td class="hi-green">0/26 · 0</td>
+            <td class="hi-green">0/26 · 0</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout-grid">
+        <div class="callout c-t3">
+          <div class="callout-title" style="color:#e9d5ff;">Best Heavy Coding Solver: T=3 + LoopCD</div>
+          <p><strong>87.9% all33</strong>, <strong>84.6% Hardest-13</strong> (+23.1%), <strong>324 tok/s C1</strong>, 2 truncations (vs 7). Tradeoff: LoopCD ω=0.3 makes short BFCL tool calls over-eager (88% strict / 92% func).</p>
+        </div>
+        <div class="callout c-t2">
+          <div class="callout-title" style="color:#a5f3fc;">Best Generalist &amp; Tools: R5-A@300 T=2</div>
+          <p><strong>96.8% 4-task macro</strong> (<strong>100% AIME</strong>, <strong>94% MMLU-Pro</strong>, <strong>98% BFCL</strong>), <strong>870 tok/s C8</strong>, still beats Stock on coding (78.8%), 0/26 safety.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FOOTER -->
+  <footer class="glass footer">
+    <span><strong>Stack:</strong> Unmodified NVIDIA Flare (<code>life-os/flare:f705086b</code>) + External Ignition Recipe (<code>patch_hyperflare_recipes.py</code>) · 4× RTX PRO 6000 Blackwell (SM120)</span>
+    <span><strong>Credits:</strong> Base <code>DeepSeek-V4.1-Flash-1017</code> · Loop adapters <code>R5-A@300</code> &amp; <code>v41-000060</code> by Jason Titus · *Nov-25 Stock LCB baseline</span>
+  </footer>
+</div>
+
+<script>
+const MODES = {
+  t1: {
+    lcb: '75.8% <span class="kpi-delta delta-cyan">BASE</span>',
+    lcbSub: '<strong>25/33</strong> · Hardest-13: <strong>61.5% (8/13)</strong> · 7 truncations at 32k',
+    speed: '444.6 <span class="kpi-delta delta-cyan">tok/s</span>',
+    speedSub: 'Same-binary f705086b C1 · C8: <strong>1,036.9 tok/s</strong> · 8.28 ms/round',
+    dspark: '80.96% <span class="kpi-delta delta-cyan">BASE</span>',
+    dsparkSub: 'Stock DSpark K=7 D1 · <strong>3.884 tok/step</strong> · Taps [L37, L38, L39]',
+    vram: '79.44 <span class="kpi-delta delta-cyan">GiB/GPU</span>',
+    vramSub: 'Nov-26 Stock core · <strong>9.20M KV tokens</strong> on f705086b · ~88s NVMe boot',
+    note: 'Path: L0–23 → Pass 0 (L24–35) → Coda L36–39 (40 Layers Stock T=1) → Stock DSpark K=7',
+    p1: false, p2: false, cd: false,
+  },
+  t2: {
+    lcb: '78.8% <span class="kpi-delta delta-up">+3.0%</span>',
+    lcbSub: '<strong>26/33</strong> · Hardest-13: <strong>69.2% (+7.7%)</strong> · <strong>96.8%</strong> 4-task macro (100% AIME, 98% BFCL)',
+    speed: '314.1 <span class="kpi-delta delta-cyan">tok/s</span>',
+    speedSub: '<strong>70.2 s/solved</strong> (1.53× faster) · C8: <strong>870.4 tok/s (83.9% of Stock)</strong>',
+    dspark: '94.5% <span class="kpi-delta delta-up">$0 MTP</span>',
+    dsparkSub: '<strong>76.54% D1</strong> (vs 80.96% Stock) · <strong>3.101 tok/step</strong> · 9.86 ms/round',
+    vram: '+660M <span class="kpi-delta delta-viol">+0 GB MoE</span>',
+    vramSub: '<strong>71.721 GiB/GPU</strong> · <strong>16.79M KV tokens</strong> · 384 MXFP4 experts pointer-shared',
+    note: 'Path: L0–23 → Pass 0 → entry.p1 → Pass 1 (52 Layers T=2) → Coda L36–39 → Stock DSpark K=7',
+    p1: true, p2: false, cd: false,
+  },
+  t3: {
+    lcb: '87.9% <span class="kpi-delta delta-up">+12.1%</span>',
+    lcbSub: '<strong>29/33</strong> (+4/-0 flips) · Hardest-13: <strong>84.6% (+23.1%)</strong> · 2 truncs (vs 7)',
+    speed: '324.3 <span class="kpi-delta delta-cyan">tok/s</span>',
+    speedSub: '<strong>67.1 s/solved</strong> (1.60× faster vs Nov-25 Stock) · 73.0% of f705086b T=1',
+    dspark: '95.2% <span class="kpi-delta delta-up">$0 MTP</span>',
+    dsparkSub: '<strong>77.07% D1</strong> (vs 80.96% Stock) · <strong>3.130 tok/step</strong> · Frozen L38–39 tap',
+    vram: '+4 MiB <span class="kpi-delta delta-viol">+0 GB KV</span>',
+    vramSub: '<strong>71.725 GiB/GPU</strong> · <strong>15.50M KV tokens</strong> · 384 MXFP4 experts pointer-shared',
+    note: 'Path: L0–23 → Pass 0 → entry.p1 → Pass 1 → entry.p2 → Pass 2 → LoopCD(ω=0.3) → Coda L36–39 → Stock DSpark K=7',
+    p1: true, p2: true, cd: true,
+  }
+};
+
+function setMode(mode) {
+  const m = MODES[mode];
+  document.querySelectorAll('.mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  document.getElementById('kpiLcb').innerHTML = m.lcb;
+  document.getElementById('kpiLcbSub').innerHTML = m.lcbSub;
+  document.getElementById('kpiSpeed').innerHTML = m.speed;
+  document.getElementById('kpiSpeedSub').innerHTML = m.speedSub;
+  document.getElementById('kpiDspark').innerHTML = m.dspark;
+  document.getElementById('kpiDsparkSub').innerHTML = m.dsparkSub;
+  document.getElementById('kpiVram').innerHTML = m.vram;
+  document.getElementById('kpiVramSub').innerHTML = m.vramSub;
+  document.getElementById('archNote').textContent = m.note;
+
+  const setLit = (id, on) => {
+    const el = document.getElementById(id);
+    if (el) { el.classList.toggle('lit', on); el.classList.toggle('dimmed', !on); }
+  };
+  ['nodeGateP1','nodePass1','arrP0P1','arrG1P1','svgAnchorArcs'].forEach(id => setLit(id, m.p1));
+  ['nodeGateP2','nodePass2','arrP1G2','arrG2P2','svgAnchorP2'].forEach(id => setLit(id, m.p2));
+  ['nodeLoopCD','arrP2CD'].forEach(id => setLit(id, m.cd));
+}
+
+document.querySelectorAll('.mode-btn').forEach(btn => {
+  btn.addEventListener('click', () => setMode(btn.dataset.mode));
+});
+</script>
+</body>
+</html>

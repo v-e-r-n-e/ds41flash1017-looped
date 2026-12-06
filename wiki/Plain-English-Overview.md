@@ -2,9 +2,11 @@
 
 > **For any reader (no ML PhD required):** Why we started this project, what "looping" an AI model means, every twist and turn along the way, what we proved on real hardware, and where it can go next.
 >
-> **Last updated:** 2026-12-05 00:45 EST
+> **Last updated:** 2026-12-05 19:22 EST
 
-[← Back to Home](Home.md)
+[← Back to Home](Home.md) · [Interactive Glassmorphic Architecture Diagram (HTML)](../docs/looped-flare-explainer.html) · [High-Res Diagram (PNG)](../docs/looped-flare-explainer.png)
+
+![Recurrent-Depth Looped 552B MoE on Native NVIDIA Flare](../docs/looped-flare-explainer.png)
 
 ---
 
