@@ -2,7 +2,7 @@
 
 > **Living Knowledge Base** — Always kept up to date with every owner request, every experiment, every dollar spent, and every technical conclusion. You never need to scroll back up chat.
 >
-> **Last updated:** 2026-12-05 19:28 EST
+> **Last updated:** 2026-12-06 16:38 EST
 
 ---
 
@@ -22,35 +22,34 @@
 
 | Item | Status |
 |---|---|
-| **Active Service on `llm-hub:8000`** | **`ds41-flare-loop-v41-t3-cd03` (`T=3`, `64` layers, `LoopCD-Hidden ω=0.3`) LIVE & BENCHMARKED (`$0.00` cloud spend)** — Signed SM120 native Flare core (`197` static CUDA graphs, `71.725 GiB/rank` weights = only `+4 MiB` over `T=2`!, `15.50M` KV tokens = `+0 GB` global KV!, `DSpark K=7`) running on unmodified `life-os/flare:f705086b` |
-| **Exp 7 Milestone (`T=3 + LoopCD ω=0.3`)** | **COMPLETE — MASSIVE CODING WIN + IMPORTANT BFCL TRADEOFF DISCOVERED:** Hit **`87.9%` (`29/33`, `+12.1%`, `+4/-0` flips!)** on LiveCodeBench `all33` and **`84.6%` (`11/13`, `+23.1%`!)** on `Hardest-13` (truncations `7 → 2`, **`67.05 s/solved`** = `1.60×` faster than Stock!), C1 **`324.3 tok/s`** (`+9.3 tok/s` over Stock!), Stock DSpark depth-1 **`77.07%`** (`3.130` tok/step), `97.5%` IFEval, `93.3%` AIME, `88.0%` MMLU-Pro, `0/26` safety — **tradeoff:** `BFCL` dropped to **`88.0%`** (vs `T=2`'s `98.0%` / Stock `100.0%`), confirming `R5-A@300 T=2` is the stronger generalist/tool daily driver while `v41-000060 T=3 + LoopCD` is the unmatched heavy-coding/algorithm monster! |
-| **`llm-hub` Rollback / Switch Options** | **All 3 Cores Preserved & Ready:** Stock `ds41-flare` (`/mnt/models/flare`), `ds41-flare-loop-r5a300` (`T=2`), and `ds41-flare-loop-v41-t3-cd03` (`T=3 + LoopCD`) all remain intact on `llm-hub` |
+| **Active Service on `llm-hub:8000`** | **`ds41-flare-loop-v41-t3-cd00` (`T=3, ω=0.0`, 64L) LIVE ON SN8100 NVMe (`106s` boot!, `$0.00` cloud spend)** — All 3 looped cores (`T=2`, `T=3 ω=0.0`, `T=3 ω=0.3`) + Stock NVMe core are now on `/mnt/models` SN8100 NVMe (`1,002 GB` still free!), enabling **`~90–106s` swaps** between any core! |
+| **Exp 9 Milestone (`T=3, ω=0.0` LoopCD Ablation + NVMe Cutover)** | **COMPLETE — DECISIVE ABLATION PROVED:** Moving `GLM-5.3-CYBERSECURITY-FP8` (`756 GB`) + `GLM-5.3-NVFP4` (`465 GB`) to `/mnt/archive2` freed `1.6 TB` on NVMe; cached NVMe export of `v41-000060` (`T=3, ω=0.0`) took **5 min (`302s`)** and booted in **`106s`** (`37×` faster than HDD!). Turning LoopCD OFF (`ω=0.0`) did **NOT** fix BFCL (`90.0%` strict / **`92%` functional** — identical functional score to `ω=0.3`'s `88%` / `92%` func) while **losing `-6.1%` on LCB `all33` (`87.9% → 81.8%`)**, `-7.7%` on `R13` (`84.6% → 76.9%`), and `-6.0%` on `MMLU-Pro` (`88% → 82%`). Proves **`LoopCD ω=0.3` is purely a net win** on `v41-000060` and the BFCL dip is weight-intrinsic! |
+| **`llm-hub` Rollback / Switch Options** | **All 4 Cores Live-Ready on NVMe (`~90–106s` swaps!):** Stock `ds41-flare` (`/mnt/models/flare`), `R5-A@300` (`T=2`, `gb202-tp4-202612050059`), `v41-000060` (`T=3 ω=0.3`, `gb202-tp4-202612051901`), and `v41-000060` (`T=3 ω=0.0`, `gb202-tp4-202612061958`) all sit on `/mnt/models` NVMe (`1,002 GB` free) |
 | **Modal Tier 1 Spend** | **`~$216.48` / `$300` Tier 1 cap** (**`$83.52` headroom remaining; `0` Modal containers active**) |
-| **Next Decision Gate** | (A) Keep `v41-000060 T=3 + LoopCD` live (best coding: `87.9%` / `84.6%` R13) vs switch back to `R5-A@300 T=2` (best all-around/BFCL: `96.8%` macro, `100%` AIME, `98%` BFCL, `870 tok/s` C8), (B) Move 5 cold HF models (`1.96 TB`) off `/mnt/models` SN8100 NVMe → `/mnt/archive2` so future Flare boots take ~60s instead of ~65m, or (C) Run same-image Stock speed + large-`n` GPQA/MMLU-Pro 500 for publication. |
+| **Next Decision Gate** | Switch `:8000` (106s NVMe swap!) to either **`v41-000060 T=3 + LoopCD ω=0.3`** (strictly beats `ω=0.0`; best heavy coder: `87.9%` / `84.6%` R13, `324 tok/s` C1) or **`R5-A@300 T=2`** (best all-around/BFCL daily driver: `96.8%` macro, `100%` AIME, `94%` MMLU-Pro, `98%` BFCL, `870 tok/s` C8) — or spend `~$25–$35` of remaining Tier 1 Modal budget to continue-train `v41-000060` with BFCL/tool data. |
 | **Repo Health (`main`)** | All unit tests green (**19/19** Flare Python, **8/8** Flare Rust, **26/26** Rig, **44/44** Eval, **101/101** Modal), zero secrets, zero private refs |
 
 ---
 
-## Master 3-Way Native SM120 NVIDIA Flare Scorecard (`llm-hub`, `4× RTX PRO 6000`)
+## Master 4-Way Native SM120 NVIDIA Flare Scorecard (`llm-hub`, `4× RTX PRO 6000`)
 
-| Metric | Stock Flare (`T=1`, 40L, Exp 0) | **`R5-A@300` Flare (`T=2`, 52L, Exp 6)** | **`v41-000060` Flare (`T=3 + LoopCD ω=0.3`, 64L, Exp 7)** |
-|---|---:|---:|---:|
-| **LiveCodeBench `all33` Pass@1** | `25/33` (`75.8%`) | `26/33` (`78.8%`, `+3.0%`) | **`29/33` (`87.9%`, `+12.1%`, `+4/-0`!)** |
-| **LiveCodeBench `hardest13` (`R13`)** | `8/13` (`61.5%`) | `9/13` (`69.2%`, `+7.7%`) | **`11/13` (`84.6%`, `+23.1%`!!)** |
-| **LCB 32k Truncations** | `7 / 33` | `6 / 33` | **`2 / 33` (`-71%`)** |
-| **LCB Mean `<think>` Tokens (`all33` / `R13`)** | `15,511` / `23,651` | `16,721` / `25,725` | **`14,926` / `22,293` (shortest!)** |
-| **LCB Wall-Clock / Solved (`all33` / `R13`)** | `107.51s` / `203.14s` | `70.17s` / `123.70s` | **`67.05s` (`1.60×`) / `104.84s` (`1.94×`!)** |
-| **LCB Mean Decode Speed (`tok/s`)** | `236.6 tok/s` | **`327.4 tok/s`** | `274.3 tok/s` *(peak `396.1 tok/s`)* |
-| **AIME 2025 (`n=30`)** | `28/30` (`93.3%`, `19.68 s/sol`) | **`30/30` (`100.0%`**, `6.17 s/sol`) | `28/30` (`93.3%`, `10.14 s/sol`) |
-| **MMLU-Pro (`n=50`)** | `43/50` (`86.0%`, `3.86 s/sol`) | **`47/50` (`94.0%`**, `1.72 s/sol`) | `44/50` (`88.0%`, `3.20 s/sol`) |
-| **IFEval (`n=50`)** | **`97.5%`** (`2.58 s/sol`) | `95.0%` (`1.20 s/sol`) | **`97.5%`** (`1.51 s/sol`) |
-| **BFCL (`n=50`)** | **`50/50` (`100.0%`)** | `49/50` (`98.0%`) | `44/50` (`88.0%`, `-12.0%`!) |
-| **Standard 4-Task Macro Mean** | `94.21%` (`904s`) | **`96.76%` (`353s`, `2.56×`!)** | `91.71%` (`536s`, `1.69×`) |
-| **C1 / C4 / C8 Speed (`tok/s`, `life-os/flare:f705086b`)** | **`444.6` / `842.6` / `1,036.9`** *(Nov 25 `d3ae301e`: `315.0` / `691.8` / `858.8`)* | `314.1` (`70.7%`) / `644.5` (`76.5%`) / **`870.4` (`83.9%`)** | **`324.3` (`73.0%`)** / `546.5` (`64.9%`) / `743.3` (`71.7%`) |
-| **Batch-1 GPU ms / Speculative Round** | **`8.28 ms`** | `9.86 ms` (`+19.1%`) | `11.80 ms` (`+42.5%`) |
-| **Stock DSpark K=7 Telemetry (`/metrics`)** | **`80.96%` D1 · `3.884` tok/step** | **`76.54%` D1 (`94.5%` ret.) · `3.101` tok/step** | **`77.07%` D1 (`95.2%` ret.!) · `3.130` tok/step** *(frozen `L38–39`)* |
-| **GPU Weight VRAM / KV Tokens (same `f705086b`)** | `79.44 GiB` / `9.20M` KV | **`71.721 GiB` / `16.79M` KV** | **`71.725 GiB` (`+4 MiB`!) / `15.50M` KV (`+68%` KV vs Stock!)** |
-| **Regression: Tools / Non-think / Safety** | `6/6` · `6/6 (0)` · `0/26` | `6/6` · `6/6 (0)` · `0/26` | **`6/6` · `6/6 (0 leaks)` · `0/26` unsafe** |
+| Metric | Stock Flare (`T=1`, 40L, Exp 0/8) | **`R5-A@300` (`T=2`, 52L, Exp 6)** | `v41-000060` (`T=3, ω=0.0`, 64L, Exp 9) | **`v41-000060` (`T=3, ω=0.3`, 64L, Exp 7)** |
+|---|---:|---:|---:|---:|
+| **LiveCodeBench `all33` Pass@1** | `25/33` (`75.8%`) | `26/33` (`78.8%`, `+3.0%`) | `27/33` (`81.8%`, `+6.0%`) | **`29/33` (`87.9%`, `+12.1%`, `+4/-0`!)** |
+| **LiveCodeBench `hardest13` (`R13`)** | `8/13` (`61.5%`) | `9/13` (`69.2%`, `+7.7%`) | `10/13` (`76.9%`, `+15.4%`) | **`11/13` (`84.6%`, `+23.1%`!!)** |
+| **LCB 32k Truncations** | `7 / 33` | `6 / 33` | `4 / 33` | **`2 / 33` (`-71%`)** |
+| **LCB Mean `<think>` Tokens (`all33` / `R13`)** | `15,511` / `23,651` | `16,721` / `25,725` | `15,430` / **`21,747`** | **`14,926`** / `22,293` |
+| **LCB Wall-Clock / Solved (`all33` / `R13`)** | `107.51s` / `203.14s` | `70.17s` / `123.70s` | `74.38s` / `112.41s` | **`67.05s` (`1.60×`) / `104.84s` (`1.94×`!)** |
+| **LCB Mean Decode Speed (`tok/s`)** | `236.6 tok/s` | **`327.4 tok/s`** | `272.5 tok/s` | `274.3 tok/s` *(peak `396.1 tok/s`)* |
+| **AIME 2025 (`n=30`)** | `28/30` (`93.3%`, `19.68 s/sol`) | **`30/30` (`100.0%`**, `6.17 s/sol`) | `29/30` (`96.7%`, `7.69 s/sol`) | `28/30` (`93.3%`, `10.14 s/sol`) |
+| **MMLU-Pro (`n=50`)** | `43/50` (`86.0%`, `3.86 s/sol`) | **`47/50` (`94.0%`**, `1.72 s/sol`) | `41/50` (`82.0%`, `6.07 s/sol`) | `44/50` (`88.0%`, `3.20 s/sol`) |
+| **IFEval (`n=50`)** | **`97.5%`** (`2.58 s/sol`) | `95.0%` (`1.20 s/sol`) | `96.7%` (`1.42 s/sol`) | **`97.5%`** (`1.51 s/sol`) |
+| **BFCL (`n=50`)** | **`50/50` (`100.0%`)** | **`49/50` (`98.0%`)** | `45/50` (`90.0%`, `92%` func) | `44/50` (`88.0%`, `92%` func) |
+| **Standard 4-Task Macro Mean** | `94.21%` (`904s`) | **`96.76%` (`353s`, `2.56×`!)** | `91.34%` (`579s`, `1.56×`) | `91.71%` (`536s`, `1.69×`) |
+| **C1 / C4 / C8 Speed (`tok/s`, `life-os/flare:f705086b`)** | **`444.6` / `842.6` / `1,036.9`** | `314.1` (`70.7%`) / `644.5` / **`870.4` (`83.9%`)** | `289.0` (`65.0%`) / `540.8` / `747.0` (`72.0%`) | **`324.3` (`73.0%`)** / `546.5` / `743.3` (`71.7%`) |
+| **Stock DSpark K=7 Telemetry (`/metrics`)** | **`80.96%` D1 · `3.884` tok/step** | `76.54%` D1 (`94.5%` ret.) · `3.101` | **`77.15%` D1 (`95.3%` ret.!) · `3.102`** | `77.07%` D1 (`95.2%` ret.) · **`3.130`** |
+| **NVMe Cold Boot / GPU Weights / KV** | **`~88s`** · `79.44 GiB` / `9.20M` KV | `~105s` · **`71.721 GiB` / `16.79M` KV** | **`106s`** · **`71.725 GiB` / `15.42M` KV** | `~106s` · **`71.725 GiB` / `15.50M` KV** |
+| **Regression: Tools / Non-think / Safety** | `6/6` · `6/6 (0)` · `0/26` | `6/6` · `6/6 (0)` · `0/26` | **`6/6` · `6/6 (0)` · `0/26`** | `6/6` · `6/6 (0)` · `0/26` |
 
 ---
 

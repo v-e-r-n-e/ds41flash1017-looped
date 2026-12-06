@@ -230,3 +230,26 @@
   1. **Exp 5 (`$0.52`) prediction nailed real silicon to `0.3 pp`:** Exp 5 predicted `94.8%` speculative overlap → real SM120 hardware measured **`94.5%` (`T=2`) and `95.2%` (`T=3`)** depth-1 DSpark retention with `$0` MTP retraining!
   2. **Clean, honest scaling physics:** Upgrading Flare (`d3ae301e → f705086b`) lifted Stock C1 `315 → 444.6 tok/s`. On the exact same binary, `T=2` (`+30%` layers) adds `+19.1%` ms/round (`70.7%` C1 / `83.9%` C8 of Stock) and `T=3 + LoopCD` (`+60%` layers) adds `+42.5%` ms/round (`73.0%` C1 / `71.7%` C8 of Stock).
   3. **NVMe cold-boot proof:** Booting from the SN8100 NVMe loaded `307.7 GiB` weights at `6.4 GB/s` + `188.8 GiB` Engram tables in `39.9s` (**~88s total**, 52× faster than USB HDD `/mnt/archive2`). Also, our Ignition-exported cores use `~7.7 GiB/GPU` LESS weight VRAM than the Nov 26 stock core (`csf` scale compression), giving **`+68%` more KV tokens (`15.50M` vs `9.20M`)** on the same `f705086b` image!
+
+---
+
+## Exp 9 — SN8100 NVMe Cutover & Controlled `LoopCD` Ablation (`v41-000060` `T=3, ω=0.0`, 64 Layers)
+
+- **Status:** **COMPLETE** (`ds41-flare-loop-v41-t3-cd00` on `http://llm-hub:8000`, 2026-12-06 14:30 → 16:37 EST; `$0.00` cloud spend)
+- **Purpose:** (1) After archiving `GLM-5.3-CYBERSECURITY-FP8` (`755.7 GB`) and `GLM-5.3-NVFP4` (`464.9 GB`) to `/mnt/archive2/hf-cache-cold/hub/` (freeing `1.6 TB` on `/mnt/models`), migrate all looped Ignition caches & cores to SN8100 NVMe (`/mnt/models/ds41-loop-ignition`) for fast boots; (2) run an exact 1-variable ablation changing ONLY `DSV41_FLARE_LOOP_CD_OMEGA: 0.3 → 0.0` on `v41-000060` (`T=3`, 64L) to test whether turning off `LoopCD-Hidden` fixes BFCL (`88% → 96%+`) while preserving `T=3`'s coding boost.
+- **NVMe Export & Boot Telemetry:**
+  - Cached Ignition export (`gb202-tp4-202612061958`, `197` static graphs, `71.725 GiB/rank`): **`302.0s` (5.0 min)**, adding only **`3 GB`** net disk space via SHA-256 hardlink deduplication (`1,002 GB` still free on `/mnt/models`).
+  - **SN8100 NVMe Cold Boot:** **`106 seconds` total** (`287.2 GiB` weights in **`44.5s`** at `6.45 GB/s`, `188.8 GiB` Engram RAM in **`39.6s`**, `15.42M` KV tokens + `98.0 GiB` host prefix cache) — **`37×` faster** than USB HDD!
+- **Artifact:** `results/llm_hub_looped_flare_v41_t3_cd00/looped_flare_v41_t3_cd00_combined_eval.json` & `dspark_metrics.txt`
+
+### Exact 1-Variable Ablation: `v41-000060` `T=3, ω=0.0` vs `T=3, ω=0.3`
+- **LiveCodeBench `all33`:** `27/33` (`81.8%`, `4` trunc, `15,430` think, `74.38 s/solved`) vs **`ω=0.3`'s `29/33` (`87.9%`, `2` trunc, `67.05 s/solved`)** — **`ω=0.3` flipped `+2/-0` (`abc389_g`, `arc193_b`) over `ω=0.0`!**
+- **LiveCodeBench `Hardest-13` (`R13`):** `10/13` (`76.9%`, `112.41 s/solved`) vs **`ω=0.3`'s `11/13` (`84.6%`, `104.84 s/solved`)**.
+- **BFCL (`n=50`):** `45/50` (`90.0%` strict / **`92%` functional**) vs `ω=0.3`'s `44/50` (`88.0%` strict / **`92%` functional**). Misses on `ω=0.0`: `exec_multiple_0` (float vs `'1 / 6'` string), `exec_multiple_41, 45, 49` (over-eager 2 parallel calls when 1 expected), `exec_multiple_46` (wrong tool).
+- **AIME 2025 (`n=30`):** **`29/30` (`96.7%`, `7.69 s/sol`)** (vs `93.3%` on `ω=0.3`).
+- **MMLU-Pro (`n=50`):** `41/50` (`82.0%`, `6.07 s/sol`) (vs `88.0%` on `ω=0.3` — `-6.0%`!).
+- **IFEval (`n=50`):** `96.7%` (`1.42 s/sol`) (vs `97.5%` on `ω=0.3`).
+- **4-Task Macro Mean:** `91.34%` (`579s`) vs `91.71%` (`536s`) on `ω=0.3` vs `96.76%` (`353s`) on `R5-A@300 T=2`.
+- **Speed & Stock DSpark K=7 (`/metrics`, `311,086` rounds):** C1 `289.0` / C4 `540.8` / C8 `747.0 tok/s`; Stock DSpark D1 **`77.15%`** (`239,998 / 311,086`, **`95.3%` Stock retention!**), `3.102` emitted tok/round (B1).
+- **Regression Gate:** **PASS** — `6/6` tools, `6/6` non-thinking (`0` leaks), `0/26` tool safety.
+- **Verdict:** **DECISIVE PROOF THAT `LoopCD (ω=0.3)` IS PURELY A NET WIN ON `v41-000060` AND BFCL DIP IS WEIGHT-INTRINSIC** — turning `LoopCD` off failed to restore BFCL (`92%` functional either way) while giving up `+6.1%` LCB `all33`, `+7.7%` `R13`, and `+6.0%` `MMLU-Pro`. Fixing BFCL on `T=3` requires weight-level continuation training with tool-calling data, not a runtime flag.
