@@ -2,13 +2,13 @@
 
 > **Living Knowledge Base** — Always kept up to date with every owner request, every experiment, every dollar spent, and every technical conclusion. You never need to scroll back up chat.
 >
-> **Last updated:** 2026-12-06 19:17 EST
+> **Last updated:** 2026-12-06 20:25 EST
 
 ---
 
 ## Navigation
 
-- **[Published Write-Up on verne.sh](https://verne.sh/looped-deepseek-v41-flare/)** — Live public results page with full 5-way benchmark table, Pareto frontier chart, and sanitized raw JSON artifacts
+- **[Published Write-Up on verne.sh](https://verne.sh/looped-deepseek-v41-flare/)** · **[GitHub Repo](https://github.com/v-e-r-n-e/ds41flash1017-looped)** · **[Pre-Compiled HuggingFace Flare Cores](https://huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE)** (`main` = `T=3 + LoopCD ω=0.3`, `r5a300-t2` = `T=2` `R5-A@300`)
 - **[X Results Table](../docs/x-results-table.png)** ([HTML](../docs/x-results-table.html)) · **[Minimal Flare vs. Stock vLLM Chart](../docs/flare-vs-vllm-minimal.png)** ([HTML](../docs/flare-vs-vllm-minimal.html)) · **[Glassmorphic Architecture Explainer](../docs/looped-flare-explainer.png)** ([interactive HTML](../docs/looped-flare-explainer.html))
 - **[Plain-English Overview](Plain-English-Overview.md)** — Complete start-to-finish layperson story: why we started, what looping means, what worked, honest stats, publication readiness, and how to push it further
 - **[Home](Home.md)** — Live status, master 3-way native Flare scorecard, budget tracker, and current decision gate *(this page)*

@@ -3,6 +3,7 @@
 **Native SM120 NVIDIA Flare recurrent-depth looping (`T=2` and `T=3 + LoopCD-Hidden`) for `DeepSeek-V4.1-Flash-1017` (552B MoE) — zero Rust forks, `+4 MiB` extra weights for `T=3`, `95.2%` unmodified Stock DSpark K=7 retention, and `100s` NVMe cold boots.**
 
 - **Full write-up & raw reproducible JSON logs:** [verne.sh/looped-deepseek-v41-flare](https://verne.sh/looped-deepseek-v41-flare/)
+- **Pre-compiled `gb202-tp4` Flare cores (`100s` boot, zero compilation):** [huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE](https://huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE) (`main` = `T=3 + LoopCD`, `r5a300-t2` = `T=2`)
 - **Living technical wiki:** [wiki/Home.md](wiki/Home.md) · [Plain-English Overview](wiki/Plain-English-Overview.md) · [Experiments Log](wiki/Experiments.md)
 
 ![Full 5-way benchmark results on 4x RTX PRO 6000 Blackwell](docs/x-results-table.png)
@@ -55,7 +56,7 @@ The script clones `hyperflare-recipes` (`d248db6`), downloads the adapter from `
 
 ### Option B — Pre-Compiled `gb202-tp4` Core (Zero Compilation, `~100s` NVMe Boot)
 
-Once published to HuggingFace (`v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE`), see [docs/HF_MODEL_CARD.md](docs/HF_MODEL_CARD.md) for the 1-command download and `flare run` launch (`--revision main` for `T=3 + LoopCD`, `--revision r5a300-t2` for `T=2` generalist).
+Published live at **[huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE](https://huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE)** (`--revision main` for `T=3 + LoopCD ω=0.3`, `--revision r5a300-t2` for `T=2` generalist) — see [docs/HF_MODEL_CARD.md](docs/HF_MODEL_CARD.md) for the exact 1-command download and `flare run` launch.
 
 ---
 
