@@ -73,30 +73,51 @@ cp "$MODEL_CARD" "$STAGE_DIR/README.md"
 
 if [[ -x "$HOME/.hf-venv/bin/python3" ]]; then
   PYTHON_BIN="$HOME/.hf-venv/bin/python3"
+  HF_BIN="$HOME/.hf-venv/bin/hf"
 elif [[ -x "$IGNITION_ROOT/hyperflare-recipes/.venv/bin/python3" ]]; then
   PYTHON_BIN="$IGNITION_ROOT/hyperflare-recipes/.venv/bin/python3"
+  HF_BIN="$IGNITION_ROOT/hyperflare-recipes/.venv/bin/hf"
 else
   PYTHON_BIN="$(command -v python3)"
+  HF_BIN="$(command -v hf || true)"
 fi
 
 echo "=== Uploading $MODE ($CORE_TAG) -> https://huggingface.co/$REPO_ID (revision=$REVISION) ==="
-"$PYTHON_BIN" - "$REPO_ID" "$REVISION" "$STAGE_DIR" <<'PY'
+"$PYTHON_BIN" - "$REPO_ID" "$REVISION" <<'PY'
 import sys
 from huggingface_hub import HfApi
 
-repo_id, revision, stage_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+repo_id, revision = sys.argv[1], sys.argv[2]
 api = HfApi()
 api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
 if revision != "main":
     api.create_branch(repo_id=repo_id, branch=revision, repo_type="model", exist_ok=True)
-api.upload_large_folder(
+PY
+
+if [[ -n "${HF_BIN:-}" && -x "$HF_BIN" ]]; then
+  "$HF_BIN" upload "$REPO_ID" "$STAGE_DIR" . \
+    --repo-type model \
+    --revision "$REVISION" \
+    --exclude "*.pem" \
+    --exclude "*signing-key*" \
+    --exclude ".DS_Store" \
+    --commit-message "Upload pre-compiled SM120 Flare core ($MODE / $CORE_TAG)"
+else
+  "$PYTHON_BIN" - "$REPO_ID" "$REVISION" "$STAGE_DIR" "$MODE" "$CORE_TAG" <<'PY'
+import sys
+from huggingface_hub import HfApi
+
+repo_id, revision, stage_dir, mode, core_tag = sys.argv[1:6]
+HfApi().upload_folder(
     repo_id=repo_id,
     repo_type="model",
     revision=revision,
     folder_path=stage_dir,
     ignore_patterns=["*.pem", "*signing-key*", ".DS_Store"],
+    commit_message=f"Upload pre-compiled SM120 Flare core ({mode} / {core_tag})",
 )
-print(f"Upload complete: https://huggingface.co/{repo_id}/tree/{revision}")
 PY
+fi
+echo "Upload complete: https://huggingface.co/$REPO_ID/tree/$REVISION"
 
 rm -rf "$STAGE_DIR"
