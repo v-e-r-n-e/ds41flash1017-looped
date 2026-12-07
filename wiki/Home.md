@@ -2,13 +2,14 @@
 
 > **Living Knowledge Base** — Always kept up to date with every owner request, every experiment, every dollar spent, and every technical conclusion. You never need to scroll back up chat.
 >
-> **Last updated:** 2026-12-06 16:38 EST
+> **Last updated:** 2026-12-06 19:17 EST
 
 ---
 
 ## Navigation
 
-- **[Glassmorphic Explainer Diagram](../docs/looped-flare-explainer.png)** ([interactive HTML](../docs/looped-flare-explainer.html)) & **[Minimal Flare vs. Stock vLLM Chart](../docs/flare-vs-vllm-minimal.png)** ([HTML](../docs/flare-vs-vllm-minimal.html)) — Publication-grade visual explainers of the 64-layer unrolled SM120 Flare execution graph and 4-way speed/accuracy comparison (`Stock vLLM` vs `Stock Flare` vs `Looped Flare T=2` vs `T=3+CD`)
+- **[Published Write-Up on verne.sh](https://verne.sh/looped-deepseek-v41-flare/)** — Live public results page with full 5-way benchmark table, Pareto frontier chart, and sanitized raw JSON artifacts
+- **[X Results Table](../docs/x-results-table.png)** ([HTML](../docs/x-results-table.html)) · **[Minimal Flare vs. Stock vLLM Chart](../docs/flare-vs-vllm-minimal.png)** ([HTML](../docs/flare-vs-vllm-minimal.html)) · **[Glassmorphic Architecture Explainer](../docs/looped-flare-explainer.png)** ([interactive HTML](../docs/looped-flare-explainer.html))
 - **[Plain-English Overview](Plain-English-Overview.md)** — Complete start-to-finish layperson story: why we started, what looping means, what worked, honest stats, publication readiness, and how to push it further
 - **[Home](Home.md)** — Live status, master 3-way native Flare scorecard, budget tracker, and current decision gate *(this page)*
 - **[User Requests & Decisions](User-Requests-and-Decisions.md)** — Complete chronological log of every owner request, requirement, and approval boundary
@@ -22,7 +23,7 @@
 
 | Item | Status |
 |---|---|
-| **Active Service on `llm-hub:8000`** | **`ds41-flare-loop-v41-t3-cd00` (`T=3, ω=0.0`, 64L) LIVE ON SN8100 NVMe (`106s` boot!, `$0.00` cloud spend)** — All 3 looped cores (`T=2`, `T=3 ω=0.0`, `T=3 ω=0.3`) + Stock NVMe core are now on `/mnt/models` SN8100 NVMe (`1,002 GB` still free!), enabling **`~90–106s` swaps** between any core! |
+| **Active Service on `llm-hub:8000`** | **`ds41-flare-loop-v41-t3-cd03` (`T=3 + LoopCD ω=0.3`, 64L) LIVE ON SN8100 NVMe (`100s` boot!, `$0.00` cloud spend)** — `15.50M` KV tokens, `98.0 GiB` host prefix cache, `DSpark K=7`. All 3 looped cores (`T=2`, `T=3 ω=0.0`, `T=3 ω=0.3`) + Stock NVMe core sit on `/mnt/models` SN8100 NVMe (`1,002 GB` free), enabling **`~90–106s` swaps** between any core! |
 | **Exp 9 Milestone (`T=3, ω=0.0` LoopCD Ablation + NVMe Cutover)** | **COMPLETE — DECISIVE ABLATION PROVED:** Moving `GLM-5.3-CYBERSECURITY-FP8` (`756 GB`) + `GLM-5.3-NVFP4` (`465 GB`) to `/mnt/archive2` freed `1.6 TB` on NVMe; cached NVMe export of `v41-000060` (`T=3, ω=0.0`) took **5 min (`302s`)** and booted in **`106s`** (`37×` faster than HDD!). Turning LoopCD OFF (`ω=0.0`) did **NOT** fix BFCL (`90.0%` strict / **`92%` functional** — identical functional score to `ω=0.3`'s `88%` / `92%` func) while **losing `-6.1%` on LCB `all33` (`87.9% → 81.8%`)**, `-7.7%` on `R13` (`84.6% → 76.9%`), and `-6.0%` on `MMLU-Pro` (`88% → 82%`). Proves **`LoopCD ω=0.3` is purely a net win** on `v41-000060` and the BFCL dip is weight-intrinsic! |
 | **`llm-hub` Rollback / Switch Options** | **All 4 Cores Live-Ready on NVMe (`~90–106s` swaps!):** Stock `ds41-flare` (`/mnt/models/flare`), `R5-A@300` (`T=2`, `gb202-tp4-202612050059`), `v41-000060` (`T=3 ω=0.3`, `gb202-tp4-202612051901`), and `v41-000060` (`T=3 ω=0.0`, `gb202-tp4-202612061958`) all sit on `/mnt/models` NVMe (`1,002 GB` free) |
 | **Modal Tier 1 Spend** | **`~$216.48` / `$300` Tier 1 cap** (**`$83.52` headroom remaining; `0` Modal containers active**) |

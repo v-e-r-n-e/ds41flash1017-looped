@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DeepSeek-V4.1-Flash Looped Native NVIDIA Flare — Full Benchmark Table</title>
+<style>
+  :root {
+    --paper: #F5F1E8;
+    --paper-2: #EDE7DA;
+    --blush: rgba(201, 59, 30, 0.055);
+    --blue-tint: rgba(27, 84, 120, 0.055);
+    --ink: #141413;
+    --ink-2: #4A4740;
+    --ink-3: #7A756B;
+    --rule: #D6CFC0;
+    --rule-soft: #E5DFD2;
+    --blue: #1B5478;
+    --red: #C93B1E;
+    --serif: "Iowan Old Style", "Charter", "New York", Georgia, serif;
+    --sans: "Helvetica Neue", "Avenir Next", -apple-system, BlinkMacSystemFont, sans-serif;
+    --mono: "SF Mono", Menlo, Consolas, ui-monospace, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    padding: 30px 40px 26px;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+    position: relative;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.03;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  .sheet {
+    position: relative;
+    max-width: 1320px;
+    margin: 0 auto;
+    border-top: 2.5px solid var(--ink);
+    padding-top: 14px;
+  }
+
+  .masthead {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 24px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--ink);
+  }
+
+  .kicker {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--red);
+    margin-bottom: 5px;
+  }
+
+  h1 {
+    font-family: var(--serif);
+    font-size: 31px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.08;
+    color: var(--ink);
+  }
+
+  .deck {
+    margin-top: 5px;
+    font-size: 13.5px;
+    color: var(--ink-2);
+  }
+  .deck strong { color: var(--ink); font-weight: 600; }
+
+  .url-badge {
+    text-align: right;
+    flex-shrink: 0;
+  }
+  .url-badge .lbl {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    display: block;
+    margin-bottom: 2px;
+  }
+  .url-badge .link {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink);
+    border-bottom: 1.5px solid var(--red);
+    padding-bottom: 1px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 6px;
+  }
+
+  thead th {
+    padding: 11px 12px 10px;
+    text-align: right;
+    vertical-align: bottom;
+    border-bottom: 1.5px solid var(--ink);
+    font-weight: 700;
+  }
+  thead th:first-child {
+    text-align: left;
+    padding-left: 4px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    width: 27%;
+  }
+  thead th.col-vllm { color: var(--ink-3); width: 13.5%; }
+  thead th.col-t1   { color: var(--ink); width: 14%; }
+  thead th.col-t2   { color: var(--blue); background: var(--blue-tint); width: 15%; border-top: 2px solid var(--blue); }
+  thead th.col-t30  { color: var(--ink-2); width: 14.5%; }
+  thead th.col-t33  { color: var(--red); background: var(--blush); width: 16%; border-top: 2px solid var(--red); }
+
+  .th-tag {
+    display: block;
+    font-family: var(--mono);
+    font-size: 9.2px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    margin-bottom: 2px;
+    opacity: 0.9;
+  }
+  .th-main {
+    display: block;
+    font-size: 13.5px;
+    letter-spacing: -0.01em;
+    line-height: 1.15;
+  }
+  .th-sub {
+    display: block;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+
+  tr.sec-row td {
+    padding: 10px 4px 5px;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    border-bottom: 1px solid var(--rule);
+    background: transparent !important;
+  }
+
+  tbody tr.data-row td {
+    padding: 7.5px 12px;
+    text-align: right;
+    font-family: var(--mono);
+    font-size: 12.2px;
+    color: var(--ink-2);
+    border-bottom: 1px solid var(--rule-soft);
+    white-space: nowrap;
+  }
+  tbody tr.data-row td:first-child {
+    text-align: left;
+    padding-left: 4px;
+    font-family: var(--sans);
+    font-size: 12.8px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  tbody tr.data-row td:first-child small {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--ink-3);
+    margin-left: 6px;
+  }
+
+  tbody tr.data-row td.c-vllm { color: var(--ink-3); }
+  tbody tr.data-row td.c-t2   { background: var(--blue-tint); }
+  tbody tr.data-row td.c-t33  { background: var(--blush); }
+
+  .win-red  { color: var(--red) !important; font-weight: 800; }
+  .win-blue { color: var(--blue) !important; font-weight: 800; }
+  .win-ink  { color: var(--ink) !important; font-weight: 800; }
+  .sub-num  { font-size: 10.2px; font-weight: 500; color: var(--ink-3); margin-left: 4px; }
+  .win-red .sub-num  { color: var(--red); opacity: 0.85; font-weight: 700; }
+  .win-blue .sub-num { color: var(--blue); opacity: 0.88; font-weight: 700; }
+  .warn-val { color: #9A4A2E !important; font-weight: 600; }
+
+  tr.macro-row td {
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    padding-top: 8.5px !important;
+    padding-bottom: 8.5px !important;
+  }
+
+  .colophon {
+    margin-top: 12px;
+    padding-top: 9px;
+    border-top: 1.5px solid var(--ink);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--ink-3);
+  }
+  .colophon strong { color: var(--ink); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header class="masthead">
+    <div>
+      <div class="kicker">NATIVE SM120 BENCHMARK · 4× RTX PRO 6000 BLACKWELL · DEEPSEEK-V4.1-FLASH (552B MoE)</div>
+      <h1>Recurrent-Depth Looping on Unmodified NVIDIA Flare</h1>
+      <p class="deck">
+        Same hardware, same <strong>NVIDIA Flare (f705086b)</strong> binary, zero Rust forks, <strong>+4 MiB</strong> weights for T=3, unmodified Stock <strong>DSpark K=7</strong>.
+      </p>
+    </div>
+    <div class="url-badge">
+      <span class="lbl">Full write-up &amp; raw JSONs</span>
+      <span class="link">verne.sh/looped-deepseek-v41-flare</span>
+    </div>
+  </header>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Benchmark / Telemetry</th>
+        <th class="col-vllm">
+          <span class="th-tag">Legacy Engine</span>
+          <span class="th-main">Stock vLLM</span>
+          <span class="th-sub">T=1 · 40L</span>
+        </th>
+        <th class="col-t1">
+          <span class="th-tag">Speed Ref</span>
+          <span class="th-main">Stock Flare</span>
+          <span class="th-sub">T=1 · 40L</span>
+        </th>
+        <th class="col-t2">
+          <span class="th-tag">Best Generalist</span>
+          <span class="th-main">Flare T=2</span>
+          <span class="th-sub">R5-A@300 · 52L</span>
+        </th>
+        <th class="col-t30">
+          <span class="th-tag">LoopCD Ablation</span>
+          <span class="th-main">Flare T=3 (ω=0)</span>
+          <span class="th-sub">v41-000060 · 64L</span>
+        </th>
+        <th class="col-t33">
+          <span class="th-tag">Best Heavy Coder</span>
+          <span class="th-main">Flare T=3 + CD</span>
+          <span class="th-sub">v41 · ω=0.3 · 64L</span>
+        </th>
+      </tr>
+    </thead>
+    <tbody>
+      <!-- SECTION 1: ACCURACY -->
+      <tr class="sec-row"><td colspan="6">01 · Reasoning, Coding &amp; Agentic Accuracy</td></tr>
+
+      <tr class="data-row">
+        <td>LiveCodeBench v6 all33 <small>C=1 · 32k cap</small></td>
+        <td class="c-vllm">75.8%<span class="sub-num">25/33</span></td>
+        <td>75.8%<span class="sub-num">25/33</span></td>
+        <td class="c-t2">78.8%<span class="sub-num">26/33</span></td>
+        <td>81.8%<span class="sub-num">27/33</span></td>
+        <td class="c-t33 win-red">87.9%<span class="sub-num">+12.1</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>LiveCodeBench Hardest-13 <small>R13 subset</small></td>
+        <td class="c-vllm">61.5%<span class="sub-num">8/13</span></td>
+        <td>61.5%<span class="sub-num">8/13</span></td>
+        <td class="c-t2">69.2%<span class="sub-num">9/13</span></td>
+        <td>76.9%<span class="sub-num">10/13</span></td>
+        <td class="c-t33 win-red">84.6%<span class="sub-num">+23.1</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>LCB 32k Truncations <small>lower is better</small></td>
+        <td class="c-vllm">7 / 33</td>
+        <td>7 / 33</td>
+        <td class="c-t2">6 / 33</td>
+        <td>4 / 33</td>
+        <td class="c-t33 win-red">2 / 33<span class="sub-num">-71%</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>AIME 2025 <small>n=30 math</small></td>
+        <td class="c-vllm">93.3%</td>
+        <td>93.3%</td>
+        <td class="c-t2 win-blue">100.0%<span class="sub-num">30/30</span></td>
+        <td>96.7%<span class="sub-num">29/30</span></td>
+        <td class="c-t33">93.3%<span class="sub-num">28/30</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>MMLU-Pro <small>n=50 hard STEM</small></td>
+        <td class="c-vllm">86.0%</td>
+        <td>86.0%</td>
+        <td class="c-t2 win-blue">94.0%<span class="sub-num">+8.0</span></td>
+        <td>82.0%</td>
+        <td class="c-t33">88.0%<span class="sub-num">+2.0</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>IFEval <small>n=50 format adherence</small></td>
+        <td class="c-vllm">97.5%</td>
+        <td class="win-ink">97.5%</td>
+        <td class="c-t2">95.0%</td>
+        <td>96.7%</td>
+        <td class="c-t33 win-red">97.5%</td>
+      </tr>
+
+      <tr class="data-row">
+        <td>BFCL Tool Calling <small>n=50 function calls</small></td>
+        <td class="c-vllm">100.0%</td>
+        <td class="win-ink">100.0%</td>
+        <td class="c-t2 win-blue">98.0%<span class="sub-num">49/50</span></td>
+        <td class="warn-val">90.0%<span class="sub-num">92% fn</span></td>
+        <td class="c-t33 warn-val">88.0%<span class="sub-num">92% fn</span></td>
+      </tr>
+
+      <tr class="data-row macro-row">
+        <td>4-Task Generalist Macro <small>AIME · MMLU · IFEval · BFCL</small></td>
+        <td class="c-vllm">94.2%</td>
+        <td>94.2%</td>
+        <td class="c-t2 win-blue">96.8%<span class="sub-num">+2.6</span></td>
+        <td>91.3%</td>
+        <td class="c-t33">91.7%</td>
+      </tr>
+
+      <!-- SECTION 2: SPEED & DSPARK -->
+      <tr class="sec-row"><td colspan="6">02 · Throughput &amp; Unmodified Stock DSpark K=7 Speculative Decoding</td></tr>
+
+      <tr class="data-row">
+        <td>C1 Single-Stream Decode <small>tok/s · vs vLLM</small></td>
+        <td class="c-vllm">169.0<span class="sub-num">1.0×</span></td>
+        <td class="win-ink">444.6<span class="sub-num">2.6×</span></td>
+        <td class="c-t2 win-blue">314.1<span class="sub-num">1.9×</span></td>
+        <td>289.0<span class="sub-num">1.7×</span></td>
+        <td class="c-t33 win-red">324.3<span class="sub-num">1.9×</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>C8 Aggregate Throughput <small>tok/s · 8 users</small></td>
+        <td class="c-vllm">359.2<span class="sub-num">1.0×</span></td>
+        <td class="win-ink">1,036.9<span class="sub-num">2.9×</span></td>
+        <td class="c-t2 win-blue">870.4<span class="sub-num">2.4×</span></td>
+        <td>747.0<span class="sub-num">2.1×</span></td>
+        <td class="c-t33">743.3<span class="sub-num">2.1×</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>LCB Wall-Clock / Solved <small>all33 · lower=better</small></td>
+        <td class="c-vllm">—</td>
+        <td>107.5 s*</td>
+        <td class="c-t2">70.2 s<span class="sub-num">1.53×</span></td>
+        <td>74.4 s<span class="sub-num">1.45×</span></td>
+        <td class="c-t33 win-red">67.1 s<span class="sub-num">1.60×</span></td>
+      </tr>
+
+      <tr class="data-row">
+        <td>Stock DSpark K=7 D1 Acc <small>$0 MTP retrain</small></td>
+        <td class="c-vllm">—</td>
+        <td class="win-ink">80.96%<span class="sub-num">3.88/st</span></td>
+        <td class="c-t2">76.54%<span class="sub-num">94.5%</span></td>
+        <td class="win-ink">77.15%<span class="sub-num">95.3%</span></td>
+        <td class="c-t33 win-red">77.07%<span class="sub-num">95.2%</span></td>
+      </tr>
+
+      <!-- SECTION 3: MEMORY, BOOT & SAFETY -->
+      <tr class="sec-row"><td colspan="6">03 · Memory Footprint, NVMe Cold Boot &amp; Safety</td></tr>
+
+      <tr class="data-row">
+        <td>GPU Weights / Live KV Pool <small>per GPU · total tok</small></td>
+        <td class="c-vllm">86.3 GiB / 0.73M</td>
+        <td>79.4 GiB / 9.2M</td>
+        <td class="c-t2 win-blue">71.7 GiB / 16.8M</td>
+        <td>71.7 GiB / 15.4M</td>
+        <td class="c-t33">71.7 GiB / 15.5M</td>
+      </tr>
+
+      <tr class="data-row">
+        <td>NVMe Boot · Safety / Leaks <small>26-case tool safety</small></td>
+        <td class="c-vllm">~240s · —</td>
+        <td class="win-ink">~88s · 0/26 · 0</td>
+        <td class="c-t2">~105s · 0/26 · 0</td>
+        <td>106s · 0/26 · 0</td>
+        <td class="c-t33 win-red">100s · 0/26 · 0</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <footer class="colophon">
+    <span style="white-space:nowrap;"><strong>Note:</strong> Upstream eager <code>vllm_loop</code> runs ~10.7 tok/s C1 (~30× slower than Looped Flare). *Stock LCB wall-clock measured on Nov-25 Flare.</span>
+    <span style="white-space:nowrap;"><strong>Adapters:</strong> Jason Titus (<code>R5-A@300</code>, <code>v41-000060</code>) · <strong>verne.sh/looped-deepseek-v41-flare</strong></span>
+  </footer>
+</div>
+</body>
+</html>
