@@ -71,8 +71,11 @@ cp -al "$CORE_DIR/weights" "$STAGE_DIR/weights"
 cp "$PUB_JSON" "$STAGE_DIR/publisher.json"
 cp "$MODEL_CARD" "$STAGE_DIR/README.md"
 
-PYTHON_BIN="$IGNITION_ROOT/hyperflare-recipes/.venv/bin/python3"
-if [[ ! -x "$PYTHON_BIN" ]]; then
+if [[ -x "$HOME/.hf-venv/bin/python3" ]]; then
+  PYTHON_BIN="$HOME/.hf-venv/bin/python3"
+elif [[ -x "$IGNITION_ROOT/hyperflare-recipes/.venv/bin/python3" ]]; then
+  PYTHON_BIN="$IGNITION_ROOT/hyperflare-recipes/.venv/bin/python3"
+else
   PYTHON_BIN="$(command -v python3)"
 fi
 
