@@ -6,9 +6,11 @@
 - **Pre-compiled `gb202-tp4` Flare cores (`100s` boot, zero compilation):** [huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE](https://huggingface.co/v-e-r-n-e/DeepSeek-V4.1-Flash-1017-Looped-FLARE) (`main` = `T=3 + LoopCD`, `r5a300-t2` = `T=2`)
 - **Living technical wiki:** [wiki/Home.md](wiki/Home.md) · [Plain-English Overview](wiki/Plain-English-Overview.md) · [Experiments Log](wiki/Experiments.md)
 
-![Full 5-way benchmark results on 4x RTX PRO 6000 Blackwell](docs/x-results-table.png)
+![Fig 1 — Speed vs Hard Coding Frontier](docs/chart-1-frontier.png)
 
-![Speed vs Coding Accuracy Pareto frontier](docs/flare-vs-vllm-minimal.png)
+![Fig 2 — Throughput, Stock DSpark K=7 Retention & KV Capacity](docs/chart-2-speed.png)
+
+![Fig 3 — Hard Coding vs Generalist & Tool Use](docs/chart-3-accuracy.png)
 
 ---
 

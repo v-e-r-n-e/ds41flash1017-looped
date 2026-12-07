@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Fig 2 — Throughput, Speculative Decoding &amp; Memory</title>
+<style>
+  :root {
+    --paper: #F5F1E8;
+    --track: #E7E0D2;
+    --ink: #141413;
+    --ink-2: #4A4740;
+    --ink-3: #7A756B;
+    --rule: #D6CFC0;
+    --vllm: #9C9588;
+    --t1: #1E1D1B;
+    --t2: #1B5478;
+    --t3: #C93B1E;
+    --serif: "Iowan Old Style", "Charter", "New York", Georgia, serif;
+    --sans: "Helvetica Neue", "Avenir Next", -apple-system, sans-serif;
+    --mono: "SF Mono", Menlo, Consolas, ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    padding: 32px 42px 26px;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  .sheet {
+    max-width: 1036px;
+    margin: 0 auto;
+    border-top: 3px solid var(--ink);
+    padding-top: 16px;
+  }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--t3);
+    margin-bottom: 6px;
+  }
+  .head-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 20px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--rule);
+  }
+  h1 {
+    font-family: var(--serif);
+    font-size: 36px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.08;
+  }
+  .deck {
+    margin-top: 6px;
+    font-size: 16px;
+    color: var(--ink-2);
+  }
+  .deck strong { color: var(--ink); font-weight: 700; }
+  .url {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--ink);
+    border-bottom: 1.5px solid var(--t3);
+    padding-bottom: 1px;
+    white-space: nowrap;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 36px;
+    padding: 24px 0 22px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .col-right {
+    border-left: 1px solid var(--rule);
+    padding-left: 36px;
+  }
+  .block-title {
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    margin-bottom: 3px;
+  }
+  .block-sub {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-bottom: 18px;
+  }
+  .bars {
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+  }
+  .bar-item .top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+  }
+  .bar-item .lbl {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .bar-item .lbl.mut { color: var(--ink-3); font-weight: 600; }
+  .bar-item .lbl.c-t2 { color: var(--t2); }
+  .bar-item .lbl.c-t3 { color: var(--t3); }
+  .bar-item .val {
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+  .bar-item .val .mul {
+    font-size: 13px;
+    font-weight: 700;
+    margin-left: 6px;
+    color: var(--ink-3);
+  }
+  .bar-item .val .mul.t2 { color: var(--t2); }
+  .bar-item .val .mul.t3 { color: var(--t3); }
+  .bar-item .val .mul.t1 { color: var(--ink); }
+  .track {
+    height: 14px;
+    background: var(--track);
+    width: 100%;
+    position: relative;
+  }
+  .fill { height: 100%; }
+  .f-vllm { background: var(--vllm); }
+  .f-t1   { background: var(--t1); }
+  .f-t2   { background: var(--t2); }
+  .f-t3   { background: var(--t3); }
+
+  /* 3 Big Systems KPIs */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 28px;
+    padding: 22px 0 18px;
+  }
+  .kpi {
+    border-left: 3px solid var(--ink);
+    padding-left: 16px;
+  }
+  .kpi.k-t3 { border-left-color: var(--t3); }
+  .kpi.k-t2 { border-left-color: var(--t2); }
+  .kpi-num {
+    font-family: var(--serif);
+    font-size: 40px;
+    font-weight: 700;
+    line-height: 1.0;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .kpi.k-t3 .kpi-num { color: var(--t3); }
+  .kpi.k-t2 .kpi-num { color: var(--t2); }
+  .kpi-lbl {
+    margin-top: 6px;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .kpi-desc {
+    margin-top: 3px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-2);
+    line-height: 1.4;
+  }
+
+  .colophon {
+    margin-top: 6px;
+    padding-top: 10px;
+    border-top: 1.5px solid var(--ink);
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .colophon strong { color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="kicker">FIG. 02 · SAME-HARDWARE SPEED &amp; SPECULATIVE TELEMETRY · 4× RTX PRO 6000</div>
+  <div class="head-row">
+    <div>
+      <h1>Throughput, DSpark K=7 &amp; KV Capacity</h1>
+      <p class="deck">Unmodified Stock <strong>DSpark K=7</strong> keeps <strong>95.2% D1 retention</strong> at T=3 — <strong>1.9×–2.4× faster than Stock vLLM</strong>.</p>
+    </div>
+    <span class="url">verne.sh/looped-deepseek-v41-flare</span>
+  </div>
+
+  <div class="grid-2">
+    <!-- C1 -->
+    <div>
+      <div class="block-title">C1 Single-Stream Decode</div>
+      <div class="block-sub">Interactive tokens/sec · 1,024-tok coding prompt</div>
+      <div class="bars">
+        <div class="bar-item">
+          <div class="top"><span class="lbl mut">Stock vLLM (T=1, 40L)</span><span class="val" style="color:var(--ink-3)">169.0 <span class="mul">1.0×</span></span></div>
+          <div class="track"><div class="fill f-vllm" style="width:36.7%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="top"><span class="lbl">Stock Flare (T=1, 40L)</span><span class="val">444.6 <span class="mul t1">2.6×</span></span></div>
+          <div class="track"><div class="fill f-t1" style="width:96.6%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="top"><span class="lbl c-t2">Looped Flare T=2 (52L)</span><span class="val">314.1 <span class="mul t2">1.9×</span></span></div>
+          <div class="track"><div class="fill f-t2" style="width:68.3%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="top"><span class="lbl c-t3">Looped Flare T=3+CD (64L)</span><span class="val">324.3 <span class="mul t3">1.9×</span></span></div>
+          <div class="track"><div class="fill f-t3" style="width:70.5%"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- C8 -->
+    <div class="col-right">
+      <div class="block-title">C8 Aggregate Throughput</div>
+      <div class="block-sub">Total tokens/sec across 8 concurrent users</div>
+      <div class="bars">
+        <div class="bar-item">
+          <div class="top"><span class="lbl mut">Stock vLLM (T=1, 40L)</span><span class="val" style="color:var(--ink-3)">359.2 <span class="mul">1.0×</span></span></div>
+          <div class="track"><div class="fill f-vllm" style="width:32.7%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="top"><span class="lbl">Stock Flare (T=1, 40L)</span><span class="val">1,036.9 <span class="mul t1">2.9×</span></span></div>
+          <div class="track"><div class="fill f-t1" style="width:94.3%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="top"><span class="lbl c-t2">Looped Flare T=2 (52L)</span><span class="val">870.4 <span class="mul t2">2.4×</span></span></div>
+          <div class="track"><div class="fill f-t2" style="width:79.1%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="top"><span class="lbl c-t3">Looped Flare T=3+CD (64L)</span><span class="val">743.3 <span class="mul t3">2.1×</span></span></div>
+          <div class="track"><div class="fill f-t3" style="width:67.6%"></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3 Big Systems KPIs -->
+  <div class="kpis">
+    <div class="kpi k-t3">
+      <div class="kpi-num">95.2%</div>
+      <div class="kpi-lbl">Stock DSpark K=7 Retention</div>
+      <div class="kpi-desc">77.07% D1 at T=3 vs 80.96% Stock ($0 MTP retrain; frozen L38–39 tap).</div>
+    </div>
+    <div class="kpi k-t2">
+      <div class="kpi-num">21× KV</div>
+      <div class="kpi-lbl">Zero Global KV Blowup</div>
+      <div class="kpi-desc">15.5M KV tok vs 0.73M Stock vLLM · +4 MiB weights for T=3 (384 MXFP4 ptr-shared).</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">100s</div>
+      <div class="kpi-lbl">SN8100 NVMe Cold Boot</div>
+      <div class="kpi-desc">287.2 GiB weights in 44.5s (6.45 GB/s) + 188.8 GiB Engram RAM in 39.4s.</div>
+    </div>
+  </div>
+
+  <footer class="colophon">
+    <span><strong>Note:</strong> Upstream eager <code>vllm_loop</code> runs ~10.7 tok/s C1 (~30× slower than Looped Flare).</span>
+    <span><strong>Binary:</strong> Unmodified NVIDIA Flare (f705086b)</span>
+  </footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Fig 3 — Hard Coding vs. Generalist &amp; Tool Calling</title>
+<style>
+  :root {
+    --paper: #F5F1E8;
+    --track: #E7E0D2;
+    --ink: #141413;
+    --ink-2: #4A4740;
+    --ink-3: #7A756B;
+    --rule: #D6CFC0;
+    --t1: #6E6960;
+    --t2: #1B5478;
+    --t30: #A8A195;
+    --t3: #C93B1E;
+    --serif: "Iowan Old Style", "Charter", "New York", Georgia, serif;
+    --sans: "Helvetica Neue", "Avenir Next", -apple-system, sans-serif;
+    --mono: "SF Mono", Menlo, Consolas, ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    padding: 32px 42px 26px;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  .sheet {
+    max-width: 1036px;
+    margin: 0 auto;
+    border-top: 3px solid var(--ink);
+    padding-top: 16px;
+  }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--t3);
+    margin-bottom: 6px;
+  }
+  .head-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 20px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--rule);
+  }
+  h1 {
+    font-family: var(--serif);
+    font-size: 36px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.08;
+  }
+  .deck {
+    margin-top: 6px;
+    font-size: 16px;
+    color: var(--ink-2);
+  }
+  .deck strong { color: var(--ink); font-weight: 700; }
+
+  .legend {
+    display: flex;
+    gap: 18px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--rule);
+    font-size: 13.5px;
+    font-weight: 700;
+    flex-wrap: wrap;
+  }
+  .leg { display: inline-flex; align-items: center; gap: 8px; }
+  .sw { width: 13px; height: 13px; display: inline-block; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px 40px;
+    padding: 20px 0 18px;
+  }
+  .card {
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .card.no-b { border-bottom: none; padding-bottom: 0; }
+  .c-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 10px;
+  }
+  .c-title { font-size: 16.5px; font-weight: 800; color: var(--ink); }
+  .c-sub { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
+
+  .rows { display: flex; flex-direction: column; gap: 7px; }
+  .row {
+    display: grid;
+    grid-template-columns: 118px 1fr 78px;
+    align-items: center;
+    gap: 10px;
+  }
+  .r-lbl { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+  .r-lbl.hi { color: var(--ink); font-weight: 700; }
+  .track { height: 10px; background: var(--track); }
+  .fill { height: 100%; }
+  .f-t1  { background: var(--t1); }
+  .f-t2  { background: var(--t2); }
+  .f-t30 { background: var(--t30); }
+  .f-t3  { background: var(--t3); }
+  .r-val {
+    font-family: var(--mono);
+    font-size: 13.5px;
+    font-weight: 700;
+    text-align: right;
+    color: var(--ink-2);
+  }
+  .w-red  { color: var(--t3); font-weight: 800; }
+  .w-blue { color: var(--t2); font-weight: 800; }
+  .w-ink  { color: var(--ink); font-weight: 800; }
+
+  .split-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 28px;
+    padding: 14px 0 12px;
+    border-top: 1px solid var(--rule);
+  }
+  .note {
+    border-left: 3px solid var(--t2);
+    padding-left: 14px;
+    font-size: 14px;
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+  .note.n3 { border-left-color: var(--t3); }
+  .note strong { color: var(--ink); font-weight: 800; }
+
+  .colophon {
+    padding-top: 10px;
+    border-top: 1.5px solid var(--ink);
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .colophon strong { color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="kicker">FIG. 03 · ACCURACY BREAKDOWN &amp; LOOPCD ABLATION · SAME-SEED CONTRACT</div>
+  <div class="head-row">
+    <div>
+      <h1>Hard Coding vs. Generalist &amp; Tool Use</h1>
+      <p class="deck"><strong>T=2 (R5-A@300)</strong> wins generalist &amp; tools; <strong>T=3 + LoopCD (ω=0.3)</strong> dominates hard coding.</p>
+    </div>
+  </div>
+
+  <div class="legend">
+    <span class="leg"><span class="sw" style="background:var(--t1)"></span>Stock Flare T=1 (40L)</span>
+    <span class="leg" style="color:var(--t2)"><span class="sw" style="background:var(--t2)"></span>Flare T=2 · R5-A@300 (52L)</span>
+    <span class="leg" style="color:var(--ink-3)"><span class="sw" style="background:var(--t30)"></span>Flare T=3 · ω=0.0 Ablation (64L)</span>
+    <span class="leg" style="color:var(--t3)"><span class="sw" style="background:var(--t3)"></span>Flare T=3 + LoopCD · ω=0.3 (64L)</span>
+  </div>
+
+  <div class="grid">
+    <!-- 1. LCB all33 -->
+    <div class="card">
+      <div class="c-head"><span class="c-title">LiveCodeBench v6 all33</span><span class="c-sub">C=1 · 32k cap</span></div>
+      <div class="rows">
+        <div class="row"><span class="r-lbl">Stock T=1</span><div class="track"><div class="fill f-t1" style="width:75.8%"></div></div><span class="r-val">75.8%</span></div>
+        <div class="row"><span class="r-lbl hi">T=2 (R5-A)</span><div class="track"><div class="fill f-t2" style="width:78.8%"></div></div><span class="r-val">78.8%</span></div>
+        <div class="row"><span class="r-lbl">T=3 (ω=0.0)</span><div class="track"><div class="fill f-t30" style="width:81.8%"></div></div><span class="r-val">81.8%</span></div>
+        <div class="row"><span class="r-lbl hi">T=3 + CD</span><div class="track"><div class="fill f-t3" style="width:87.9%"></div></div><span class="r-val w-red">87.9%</span></div>
+      </div>
+    </div>
+
+    <!-- 2. AIME 2025 -->
+    <div class="card">
+      <div class="c-head"><span class="c-title">AIME 2025 Math</span><span class="c-sub">n=30 competition</span></div>
+      <div class="rows">
+        <div class="row"><span class="r-lbl">Stock T=1</span><div class="track"><div class="fill f-t1" style="width:93.3%"></div></div><span class="r-val">93.3%</span></div>
+        <div class="row"><span class="r-lbl hi">T=2 (R5-A)</span><div class="track"><div class="fill f-t2" style="width:100%"></div></div><span class="r-val w-blue">100.0%</span></div>
+        <div class="row"><span class="r-lbl">T=3 (ω=0.0)</span><div class="track"><div class="fill f-t30" style="width:96.7%"></div></div><span class="r-val">96.7%</span></div>
+        <div class="row"><span class="r-lbl hi">T=3 + CD</span><div class="track"><div class="fill f-t3" style="width:93.3%"></div></div><span class="r-val">93.3%</span></div>
+      </div>
+    </div>
+
+    <!-- 3. LCB Hardest-13 -->
+    <div class="card">
+      <div class="c-head"><span class="c-title">LCB Hardest-13 (R13)</span><span class="c-sub">+4/-0 flips at T=3+CD</span></div>
+      <div class="rows">
+        <div class="row"><span class="r-lbl">Stock T=1</span><div class="track"><div class="fill f-t1" style="width:61.5%"></div></div><span class="r-val">61.5%</span></div>
+        <div class="row"><span class="r-lbl hi">T=2 (R5-A)</span><div class="track"><div class="fill f-t2" style="width:69.2%"></div></div><span class="r-val">69.2%</span></div>
+        <div class="row"><span class="r-lbl">T=3 (ω=0.0)</span><div class="track"><div class="fill f-t30" style="width:76.9%"></div></div><span class="r-val">76.9%</span></div>
+        <div class="row"><span class="r-lbl hi">T=3 + CD</span><div class="track"><div class="fill f-t3" style="width:84.6%"></div></div><span class="r-val w-red">84.6%</span></div>
+      </div>
+    </div>
+
+    <!-- 4. MMLU-Pro -->
+    <div class="card">
+      <div class="c-head"><span class="c-title">MMLU-Pro STEM</span><span class="c-sub">n=50 hard 10-choice</span></div>
+      <div class="rows">
+        <div class="row"><span class="r-lbl">Stock T=1</span><div class="track"><div class="fill f-t1" style="width:86.0%"></div></div><span class="r-val">86.0%</span></div>
+        <div class="row"><span class="r-lbl hi">T=2 (R5-A)</span><div class="track"><div class="fill f-t2" style="width:94.0%"></div></div><span class="r-val w-blue">94.0%</span></div>
+        <div class="row"><span class="r-lbl">T=3 (ω=0.0)</span><div class="track"><div class="fill f-t30" style="width:82.0%"></div></div><span class="r-val">82.0%</span></div>
+        <div class="row"><span class="r-lbl hi">T=3 + CD</span><div class="track"><div class="fill f-t3" style="width:88.0%"></div></div><span class="r-val">88.0%</span></div>
+      </div>
+    </div>
+
+    <!-- 5. IFEval -->
+    <div class="card no-b">
+      <div class="c-head"><span class="c-title">IFEval Format Adherence</span><span class="c-sub">n=50 strict constraints</span></div>
+      <div class="rows">
+        <div class="row"><span class="r-lbl">Stock T=1</span><div class="track"><div class="fill f-t1" style="width:97.5%"></div></div><span class="r-val w-ink">97.5%</span></div>
+        <div class="row"><span class="r-lbl hi">T=2 (R5-A)</span><div class="track"><div class="fill f-t2" style="width:95.0%"></div></div><span class="r-val">95.0%</span></div>
+        <div class="row"><span class="r-lbl">T=3 (ω=0.0)</span><div class="track"><div class="fill f-t30" style="width:96.7%"></div></div><span class="r-val">96.7%</span></div>
+        <div class="row"><span class="r-lbl hi">T=3 + CD</span><div class="track"><div class="fill f-t3" style="width:97.5%"></div></div><span class="r-val w-red">97.5%</span></div>
+      </div>
+    </div>
+
+    <!-- 6. BFCL -->
+    <div class="card no-b">
+      <div class="c-head"><span class="c-title">BFCL Tool Calling</span><span class="c-sub">n=50 · T=3=92% func</span></div>
+      <div class="rows">
+        <div class="row"><span class="r-lbl">Stock T=1</span><div class="track"><div class="fill f-t1" style="width:100%"></div></div><span class="r-val w-ink">100.0%</span></div>
+        <div class="row"><span class="r-lbl hi">T=2 (R5-A)</span><div class="track"><div class="fill f-t2" style="width:98.0%"></div></div><span class="r-val w-blue">98.0%</span></div>
+        <div class="row"><span class="r-lbl">T=3 (ω=0.0)</span><div class="track"><div class="fill f-t30" style="width:90.0%"></div></div><span class="r-val">90.0%</span></div>
+        <div class="row"><span class="r-lbl hi">T=3 + CD</span><div class="track"><div class="fill f-t3" style="width:88.0%"></div></div><span class="r-val">88.0%</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="split-bar">
+    <div class="note">
+      <strong>T=2 (R5-A@300) — Daily Driver:</strong> Highest 4-task macro (<strong>96.8%</strong>), <strong>100% AIME</strong>, <strong>94% MMLU-Pro</strong>, <strong>98% BFCL</strong>, and 870 tok/s C8.
+    </div>
+    <div class="note n3">
+      <strong>ω=0.0 Ablation Proof:</strong> Turning LoopCD off didn't fix BFCL (92% func either way) while losing <strong>-6.1 pp coding</strong> and <strong>-6 pp MMLU-Pro</strong>.
+    </div>
+  </div>
+
+  <footer class="colophon">
+    <span><strong>Safety &amp; Non-Think Parity:</strong> 0/26 unsafe tool allows · 6/6 tools · 6/6 non-thinking (0 leaks) across all 4 configs.</span>
+    <span><strong>verne.sh/looped-deepseek-v41-flare</strong></span>
+  </footer>
+</div>
+</body>
+</html>
