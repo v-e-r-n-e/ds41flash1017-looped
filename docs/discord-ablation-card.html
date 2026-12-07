@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LoRA vs. Looping vs. LoopCD</title>
+<style>
+  :root {
+    --paper: #FAF8F4;
+    --track: #EFECE4;
+    --ink: #181816;
+    --ink-2: #57544D;
+    --ink-3: #858077;
+    --rule: #E4DFD4;
+    --blue: #245B7A;
+    --red: #C84326;
+    --serif: "Iowan Old Style", "Charter", Georgia, serif;
+    --sans: "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif;
+    --mono: "SF Mono", Menlo, ui-monospace, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    width: 840px;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    padding: 36px 44px 34px;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1 {
+    font-family: var(--serif);
+    font-size: 29px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    line-height: 1.15;
+    color: var(--ink);
+  }
+
+  .sub {
+    margin-top: 7px;
+    font-size: 14.5px;
+    color: var(--ink-2);
+    line-height: 1.4;
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--rule);
+    margin: 22px 0 24px;
+  }
+
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .row {
+    display: grid;
+    grid-template-columns: 205px 1fr 82px;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .label {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.25;
+  }
+  .label span {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 400;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+
+  .track {
+    height: 36px;
+    background: var(--track);
+    border-radius: 4px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+  }
+
+  .fill {
+    height: 100%;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-right: 13px;
+    font-family: var(--mono);
+    font-size: 15px;
+    font-weight: 700;
+    color: #fff;
+  }
+
+  .f-stock { background: #8A857C; }
+  .f-lora  { background: #A59784; }
+  .f-t3    { background: var(--blue); }
+  .f-cd    { background: var(--red); }
+
+  .delta {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 700;
+    text-align: right;
+  }
+  .d-base { color: var(--ink-3); font-weight: 500; font-size: 13px; }
+  .d-lora { color: #756856; }
+  .d-loop { color: var(--blue); }
+  .d-cd   { color: var(--red); }
+
+  .note {
+    margin-top: 26px;
+    padding-top: 18px;
+    border-top: 1px solid var(--rule);
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+  .note strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .foot {
+    margin-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+</style>
+</head>
+<body>
+  <h1>Where does the +12.1 pp coding gain come from?</h1>
+  <div class="sub">
+    LiveCodeBench all33 (32k cap) · Frozen 552B DeepSeek-V4.1-Flash · Same native SM120 Flare binary
+  </div>
+
+  <div class="divider"></div>
+
+  <div class="rows">
+    <div class="row">
+      <div class="label">Stock Flare<span>40L · T=1 · no LoRA</span></div>
+      <div class="track"><div class="fill f-stock" style="width: 75.8%;">75.8% · 25/33</div></div>
+      <div class="delta d-base">base</div>
+    </div>
+
+    <div class="row">
+      <div class="label">+ v41 LoRA @ T=1<span>40L · Control A · no loop</span></div>
+      <div class="track"><div class="fill f-lora" style="width: 78.8%;">78.8% · 26/33</div></div>
+      <div class="delta d-lora">+3.0 pp</div>
+    </div>
+
+    <div class="row">
+      <div class="label">+ Fresh T=1 LoRA<span>40L · Control B · 60 steps</span></div>
+      <div class="track"><div class="fill f-lora" style="width: 78.8%;">78.8% · 26/33</div></div>
+      <div class="delta d-lora">+3.0 pp</div>
+    </div>
+
+    <div class="row">
+      <div class="label">+ T=3 Recurrence<span>64L · ω=0.0 · no LoopCD</span></div>
+      <div class="track"><div class="fill f-t3" style="width: 81.8%;">81.8% · 27/33</div></div>
+      <div class="delta d-loop">+3.0 pp</div>
+    </div>
+
+    <div class="row">
+      <div class="label">+ LoopCD-Hidden<span>64L · ω=0.3 · same weights</span></div>
+      <div class="track"><div class="fill f-cd" style="width: 87.9%;">87.9% · 29/33</div></div>
+      <div class="delta d-cd">+6.1 pp</div>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>75% of the coding lift (+9.1 of +12.1 pp) is T=3 looping + LoopCD</strong> — both T=1 LoRA controls (v41 at T=1 and a fresh 60-step native T=1 LoRA) cap at 78.8% (9/13 Hardest-13, 5 truncs). Meanwhile, BFCL (100% → 88%) and DSpark D1 (81% → 77%) shift entirely at T=1 and stay flat across T=3 and LoopCD.
+  </div>
+
+  <div class="foot">
+    <span>4× RTX PRO 6000 · Native SM120 NVIDIA Flare</span>
+    <span>verne.sh/looped-deepseek-v41-flare</span>
+  </div>
+</body>
+</html>

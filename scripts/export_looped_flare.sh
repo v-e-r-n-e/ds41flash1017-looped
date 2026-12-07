@@ -132,7 +132,7 @@ fi
 
 # 3. Apply our external recurrent-depth patch to hyperflare-recipes
 echo "=== Patching hyperflare-recipes with deepseek41_loop (T=2 / T=3 + LoopCD + pointer sharing) ==="
-python3 "$WORK_DIR/patch_hyperflare_recipes.py" --recipes-dir "$WORK_DIR/hyperflare-recipes"
+python3 "$WORK_DIR/patch_hyperflare_recipes.py" "$WORK_DIR/hyperflare-recipes"
 
 # 4. Run Ignition export inside container with all SM120 fixes
 echo "=== Running Ignition export (first run builds b12x cache; subsequent exports take ~5 min on NVMe) ==="

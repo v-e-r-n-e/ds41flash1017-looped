@@ -189,6 +189,8 @@ class SFTTrainConfig:
     fsdp_sharding_strategy: str = "FULL_SHARD"
     gradient_checkpointing: bool = True
     seed: int = 42
+    t1_control: bool = False          # Native T=1 non-looped LoRA control (L24-35 core + L36-37 coda, L38-39 frozen)
+    coda_end_layer: int = 39          # 39 default; set 37 to match v41-000060 frozen L38-39 readout
 
     def validate(self) -> Any:
         if self.tier not in (1, 2):
@@ -600,6 +602,8 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
 
     is_tier2 = tier >= 2
     max_depth = 3 if (is_tier2 or depth_probs[2] > 0.0) else 2
+    t1_control = bool(config_dict.get("t1_control", False))
+    coda_end_cfg = int(config_dict.get("coda_end_layer", 37 if t1_control else DS41_ARCH.coda_end))
     controller = build_torch_loop_adapter_suite(
         layers=layers,
         layer_device_map=layer_device,
@@ -609,7 +613,7 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
         core_start=DS41_ARCH.loop_core_start,
         core_end=min(DS41_ARCH.loop_core_end, consumer_end),
         coda_start=DS41_ARCH.coda_start,
-        coda_end=consumer_end,
+        coda_end=min(coda_end_cfg, consumer_end),
         lora_rank=lora_rank,
         lora_alpha=lora_alpha,
         max_depth=max_depth,
@@ -620,6 +624,9 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
         pass_step_embeddings=is_tier2,
         dtype=compute_dtype,
     )
+    if t1_control:
+        for p in controller.entry_gate.parameters():
+            p.requires_grad_(False)
 
     trainable_params = [p for p in controller.parameters() if p.requires_grad]
     trainable_count = sum(int(p.numel()) for p in trainable_params)
@@ -782,12 +789,13 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
             step_depths: List[int] = []
 
             for _micro in range(grad_accum):
-                depth = sample_randomized_depth(py_rng, depth_probs=depth_probs)
+                depth = 1 if t1_control else sample_randomized_depth(py_rng, depth_probs=depth_probs)
                 depth_counts[depth] = depth_counts.get(depth, 0) + 1
                 sample = _next_sequence()
 
-                # T=1 is bit-exact stock fallback -> skip gradient accumulation on loop adapters
-                if depth == 1:
+                # T=1 is bit-exact stock fallback in looped training -> skip gradient accumulation
+                # EXCEPT in explicit native T=1 LoRA control mode (t1_control=True)
+                if depth == 1 and not t1_control:
                     continue
                 step_depths.append(depth)
 
@@ -849,11 +857,22 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
                 anchor_pre = anchor_pre.detach()
 
                 # Pass 0 through L24..L35 (enters with anchor_pre).
-                # For Tier 1 (is_tier2=False), Pass 0 runs with core=False and zero trainable params,
-                # so running under torch.no_grad() skips 12 layers of frozen recompute + backward
-                # with bit-exact gradients for EntryGate, Pass-1 Core LoRA, and Coda LoRA.
-                controller.set_mode(core=is_tier2, coda=False, pass_idx=0)
+                # For Tier 1 looped (is_tier2=False, t1_control=False), Pass 0 runs frozen stock.
+                # For native T=1 LoRA control (t1_control=True), Pass 0 runs WITH Core LoRA & gradients!
+                controller.set_mode(core=bool(is_tier2 or t1_control), coda=False, pass_idx=0)
                 if is_tier2:
+                    h = anchor_h.clone().requires_grad_(True)
+                    h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
+                        h,
+                        anchor_pre,
+                        skv_a,
+                        ik_a,
+                        sel_a,
+                        cand_a,
+                        DS41_ARCH.loop_core_start,
+                        min(DS41_ARCH.loop_core_end, consumer_end),
+                    )
+                elif t1_control:
                     h = anchor_h.clone().requires_grad_(True)
                     h, pre_curr, skv_p, ik_p, sel_p, cand_p = _run_layer_block(
                         h,
@@ -928,7 +947,7 @@ def _run_torch_sft_training(config_dict: Dict[str, Any], *, tier2_approved: bool
 
                 ce_loss = F.cross_entropy(shift_logits, shift_labels)
                 aux_loss = controller.pop_router_aux_loss(head_device)
-                d_w = depth_weights[min(depth - 1, len(depth_weights) - 1)]
+                d_w = 1.0 if t1_control else depth_weights[min(depth - 1, len(depth_weights) - 1)]
                 micro_loss = (d_w * ce_loss + router_aux_w * aux_loss) / float(grad_accum)
                 micro_loss.backward()
                 step_loss_val += float(ce_loss.detach().item())
@@ -1096,6 +1115,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Required explicit Gate 1 approval flag before launching Tier 2 cloud training.",
     )
+    parser.add_argument("--t1-control", action="store_true", help="Train a native T=1 non-looped LoRA control (L24-35 + L36-37, frozen L38-39).")
+    parser.add_argument("--coda-end-layer", type=int, default=None, help="Last coda LoRA layer (default 39, or 37 for --t1-control).")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--local-smoke", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -1113,6 +1134,7 @@ def _build_sft_config_from_args(args: argparse.Namespace) -> SFTTrainConfig:
     lora_rank = args.lora_rank if args.lora_rank is not None else (16 if is_t1 else 96)
     router_lora_rank = args.router_lora_rank if args.router_lora_rank is not None else (0 if is_t1 else 48)
     depth_probs = (0.15, 0.85, 0.0) if is_t1 else (0.15, 0.50, 0.35)
+    coda_end_layer = args.coda_end_layer if args.coda_end_layer is not None else (37 if args.t1_control else 39)
     return SFTTrainConfig(
         tier=args.tier,
         run_name=run_name,
@@ -1127,6 +1149,8 @@ def _build_sft_config_from_args(args: argparse.Namespace) -> SFTTrainConfig:
         replay_ratio=args.replay_ratio,
         depth_probs=depth_probs,
         init_adapter_path=args.init_adapter_path,
+        t1_control=bool(args.t1_control),
+        coda_end_layer=coda_end_layer,
     )
 
 
@@ -1247,6 +1271,8 @@ def modal_entrypoint(
     prior_tier_spend_usd: float = 0.0,
     max_budget_usd: float = 0.0,
     tier2_approved: bool = False,
+    t1_control: bool = False,
+    coda_end_layer: int = 0,
     dry_run: bool = False,
     local_smoke: bool = False,
     json_output: bool = False,
@@ -1284,6 +1310,10 @@ def modal_entrypoint(
         argv.extend(["--max-budget-usd", str(max_budget_usd)])
     if tier2_approved:
         argv.append("--tier2-approved")
+    if t1_control:
+        argv.append("--t1-control")
+    if coda_end_layer > 0:
+        argv.extend(["--coda-end-layer", str(coda_end_layer)])
     if dry_run:
         argv.append("--dry-run")
     if local_smoke:

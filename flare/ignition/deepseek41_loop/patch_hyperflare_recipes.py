@@ -73,8 +73,8 @@ def get_loop_adapter_dir() -> Optional[Path]:
 def get_loop_depth() -> int:
     raw = os.environ.get("DSV41_FLARE_LOOP_DEPTH", "2").strip()
     depth = int(raw) if raw else 2
-    if depth not in (2, 3):
-        raise ValueError(f"DSV41_FLARE_LOOP_DEPTH must be 2 or 3, got {depth}")
+    if depth not in (1, 2, 3):
+        raise ValueError(f"DSV41_FLARE_LOOP_DEPTH must be 1, 2, or 3, got {depth}")
     return depth
 
 
@@ -111,8 +111,14 @@ def expand_text_config_for_loop(text: dict, *, loop_depth: Optional[int] = None)
 
 
 def map_virtual_layer(virtual_idx: int, *, loop_depth: Optional[int] = None) -> Tuple[int, Optional[str]]:
-    """Map unrolled T=2 (52L) or T=3 (64L) index -> (base_checkpoint_layer_idx, lora_scope)."""
+    """Map T=1 (40L LoRA control), T=2 (52L), or T=3 (64L) index -> (base_checkpoint_layer_idx, lora_scope)."""
     depth = get_loop_depth() if loop_depth is None else int(loop_depth)
+    if depth == 1:
+        if virtual_idx < CORE_START:
+            return virtual_idx, None
+        if virtual_idx < CODA_START:
+            return virtual_idx, "core"
+        return virtual_idx, "coda"
     if virtual_idx < 36:
         return virtual_idx, None
     if virtual_idx < 48:
@@ -135,7 +141,8 @@ class SushiLoopAdapterBank:
             raise ValueError(f"Unsupported loop adapter format: {self.cfg.get('format')!r}")
         self.lora_scale = float(self.cfg.get("lora_scale", 2.0))
         self.delta_rms_match = bool(self.cfg.get("delta_rms_match", False))
-        self.entry = load_file(str(self.adapter_dir / "entry.safetensors"), device="cpu")
+        entry_path = self.adapter_dir / "entry.safetensors"
+        self.entry = load_file(str(entry_path), device="cpu") if entry_path.is_file() else {}
         self.core: Dict[str, torch.Tensor] = {}
         self.coda: Dict[str, torch.Tensor] = {}
         for sf in sorted((self.adapter_dir / "core").glob("*.safetensors")):
@@ -158,8 +165,10 @@ class SushiLoopAdapterBank:
             "b": persistent_copy(mat_b.to(device=device)),
         }
 
-    def build_persistent_entry_gates(self, device, *, loop_depth: Optional[int] = None) -> Dict[str, Dict[str, torch.Tensor]]:
+    def build_persistent_entry_gates(self, device, *, loop_depth: Optional[int] = None) -> Optional[Dict[str, Dict[str, torch.Tensor]]]:
         depth = get_loop_depth() if loop_depth is None else int(loop_depth)
+        if depth <= 1:
+            return None
         gates = {"p1": self._build_entry_slot("p1", device)}
         if depth >= 3:
             if "entry.p2.gs" not in self.entry:
